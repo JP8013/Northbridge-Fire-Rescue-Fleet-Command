@@ -12,11 +12,9 @@ import {
   fmtMoney,
   fmtShortMoney,
   getConditionColor,
-  isAerial,
   isEngine,
   isHeavyRescue
 } from '../utils/format.js';
-import { getUsableBays } from '../utils/fleet.js';
 import { getTier1PmReductionPct, isFireApparatus, normalizeFireBrand } from '../utils/standardization.js';
 
 const BUILDER_CATEGORIES = [
@@ -29,7 +27,6 @@ const BUILDER_CATEGORIES = [
 ];
 
 export default function ProcurementTab({
-  fleet,
   stations,
   buildQueue,
   marketListings,
@@ -41,10 +38,6 @@ export default function ProcurementTab({
   activeEffects = [],
   selectedModel,
   builderQuote,
-  builderCallsigns,
-  builderUnitStations,
-  onChangeUnitStation,
-  builderStationValidation,
   builderBundleReason,
   builderLoyaltyInfo,
   builderCategory,
@@ -59,38 +52,20 @@ export default function ProcurementTab({
   setBuilderTank,
   builderBody,
   setBuilderBody,
-  builderStation,
-  setBuilderStation,
-  builderCallsign,
-  setBuilderCallsign,
   builderQuantity,
   setBuilderQuantity,
   builderPayment,
   setBuilderPayment,
-  onPlaceCustomOrder,
-  onBuyMarketListing,
+  preferredReplaceUnit = null,
+  onClearPreferredReplace,
+  onOpenCustomPurchase,
+  onOpenMarketPurchase,
   onResetUsedMarket
 }) {
   const isFireModel = isFireApparatus(selectedModel.category);
   const effectiveQty = isFireModel ? builderQuantity : 1;
   const supplyCrunchEffect = activeEffects.find((e) => e.type === 'supply-crunch') || null;
   const supplyRetainerEffect = activeEffects.find((e) => e.type === 'supply-retainer') || null;
-
-  const formatStationOptionLabel = (st) => {
-    const used =
-      fleet.filter((u) => u.stationId === st.id).length +
-      buildQueue.filter((b) => b.stationId === st.id).length;
-    const usable = getUsableBays(st);
-    const open = Math.max(0, usable - used);
-    if (st.isReserveLot) {
-      return `${st.name} (${open} open / ${usable} Spaces)`;
-    }
-    const usedAerial =
-      fleet.filter((u) => u.stationId === st.id && isAerial(u.category)).length +
-      buildQueue.filter((b) => b.stationId === st.id && isAerial(b.category)).length;
-    const openAerial = Math.max(0, st.aerialBays - usedAerial);
-    return `${st.name} (${open} open / ${usable} Bays • ${openAerial} Aerial open)`;
-  };
 
   return (
     <div className="space-y-6">
@@ -210,6 +185,7 @@ export default function ProcurementTab({
                 setBuilderCategory(null);
                 setBuilderModelId(null);
                 setBuilderQuantity(1);
+                if (onClearPreferredReplace) onClearPreferredReplace();
               }}
               className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-slate-300 cursor-pointer transition"
             >
@@ -217,6 +193,22 @@ export default function ProcurementTab({
             </button>
           )}
         </div>
+
+        {preferredReplaceUnit && (
+          <div className="bg-cyan-950/45 border border-cyan-500/50 rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-xs text-cyan-100">
+            <span>
+              <strong>Replacement Target Selected:</strong> {preferredReplaceUnit.callsign} ({preferredReplaceUnit.year}{' '}
+              {preferredReplaceUnit.brand} {preferredReplaceUnit.model}) — will be pre-selected when you open Assign & Order.
+            </span>
+            <button
+              onClick={onClearPreferredReplace}
+              className="p-1 rounded hover:bg-cyan-900/60 text-cyan-300 cursor-pointer shrink-0"
+              aria-label="Clear replacement target"
+            >
+              <Icons.X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* STEP 1: SELECT APPARATUS TYPE */}
         <div className="space-y-2">
@@ -282,17 +274,6 @@ export default function ProcurementTab({
                       if (!isFireApparatus(m.category)) setBuilderQuantity(1);
                       if (m.defaultPump) setBuilderPump(m.defaultPump);
                       if (m.defaultTank) setBuilderTank(m.defaultTank);
-                      const prefix =
-                        m.category === 'ambulance'
-                          ? 'Medic'
-                          : m.category === 'tower-ladder'
-                          ? 'Tower'
-                          : isAerial(m.category)
-                          ? 'Ladder'
-                          : isHeavyRescue(m.category)
-                          ? 'Rescue'
-                          : 'Engine';
-                      setBuilderCallsign(`${prefix} ${fleet.length + buildQueue.length + 1}`);
                     }}
                     className={`p-3.5 rounded-xl border text-left cursor-pointer transition flex flex-col justify-between gap-2 ${
                       isSelected
@@ -387,88 +368,6 @@ export default function ProcurementTab({
                         </button>
                       ))}
                     </div>
-                  </div>
-                )}
-
-                {/* Callsign & Single/Per-Unit Station Assignment */}
-                {effectiveQty === 1 ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-bold text-slate-300 mb-1">Unit Callsign</label>
-                      <input
-                        type="text"
-                        value={builderCallsign}
-                        onChange={(e) => setBuilderCallsign(e.target.value)}
-                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-bold text-slate-300 mb-1">Assign to Station</label>
-                      <select
-                        value={builderStation}
-                        onChange={(e) => setBuilderStation(e.target.value)}
-                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
-                      >
-                        {stations.map((st) => (
-                          <option key={st.id} value={st.id}>
-                            {formatStationOptionLabel(st)}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-2.5 bg-slate-950/70 border border-slate-800 rounded-xl p-3">
-                    <div>
-                      <label className="block text-xs font-bold text-slate-300 mb-1">
-                        Starting Callsign (Auto-Increments for {effectiveQty} Units)
-                      </label>
-                      <input
-                        type="text"
-                        value={builderCallsign}
-                        onChange={(e) => setBuilderCallsign(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
-                      />
-                    </div>
-
-                    <div className="space-y-1.5 pt-1">
-                      <div className="text-[11px] font-bold text-slate-400">
-                        Per-Unit Station Assignment
-                      </div>
-                      {builderCallsigns.map((cs, idx) => (
-                        <div
-                          key={`unit-assign-${idx}`}
-                          className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 py-2"
-                        >
-                          <div className="sm:col-span-4 text-xs font-extrabold text-white flex items-center gap-1.5">
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-600/30 border border-red-500/40 text-red-200 font-mono">
-                              #{idx + 1}
-                            </span>
-                            <span>{cs}</span>
-                          </div>
-                          <div className="sm:col-span-8">
-                            <select
-                              value={builderUnitStations[idx] || builderStation}
-                              onChange={(e) => onChangeUnitStation(idx, e.target.value)}
-                              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
-                            >
-                              {stations.map((st) => (
-                                <option key={st.id} value={st.id}>
-                                  {formatStationOptionLabel(st)}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {!builderStationValidation.ok && (
-                  <div className="bg-rose-950/60 border border-rose-500/50 rounded-xl p-2.5 text-xs text-rose-200 flex items-start gap-2">
-                    <Icons.Alert className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                    <span>{builderStationValidation.reason}</span>
                   </div>
                 )}
 
@@ -583,7 +482,7 @@ export default function ProcurementTab({
                       brand={selectedModel.brand}
                       model={selectedModel.model}
                       livery={selectedModel.category === 'ambulance' ? emsLivery || livery : livery}
-                      callsign={builderCallsigns[0] || builderCallsign}
+                      callsign={preferredReplaceUnit?.callsign || ''}
                       cabStyle={builderQuote.cabLabel}
                       year={currentYear}
                       condition={100}
@@ -683,13 +582,12 @@ export default function ProcurementTab({
                 </div>
 
                 <button
-                  onClick={onPlaceCustomOrder}
-                  disabled={!builderStationValidation.ok}
-                  className="w-full py-3 rounded-xl bg-red-600 hover:bg-red-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-extrabold shadow-lg cursor-pointer transition"
+                  onClick={onOpenCustomPurchase}
+                  className="w-full py-3 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-extrabold shadow-lg cursor-pointer transition"
                 >
                   {effectiveQty > 1
-                    ? `Sign Factory Contract & Order ${effectiveQty} Units (${builderCallsigns[0]}–${builderCallsigns[builderCallsigns.length - 1]})`
-                    : `Sign Factory Contract & Order ${builderCallsigns[0] || 'Apparatus'}`}
+                    ? `Assign Replacement / Stations & Order ${effectiveQty} Units →`
+                    : 'Assign Replacement / Station & Order →'}
                 </button>
               </div>
             </div>
@@ -712,7 +610,14 @@ export default function ProcurementTab({
                 <div key={ord.id} className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2">
                   <div className="flex justify-between items-start text-xs">
                     <div>
-                      <div className="font-extrabold text-white">{ord.callsign}</div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-extrabold text-white">{ord.callsign}</span>
+                        {ord.replacesCallsign && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 font-bold">
+                            Replacing {ord.replacesCallsign} → {ord.replaceDisposition === 'auction' ? 'Auto-Auction' : 'Reserve'}
+                          </span>
+                        )}
+                      </div>
                       <div className="text-slate-400">
                         {ord.brand} {ord.model} • {destSt ? destSt.name.split('—')[0].trim() : 'Station'}
                       </div>
@@ -789,17 +694,13 @@ export default function ProcurementTab({
                 />
               </div>
 
-              <div className="flex flex-wrap gap-1.5">
-                {stations.map((st) => (
-                  <button
-                    key={st.id}
-                    onClick={() => onBuyMarketListing(item, st.id)}
-                    className="flex-1 min-w-[78px] py-2 px-2 rounded-lg bg-slate-800 hover:bg-emerald-700 border border-slate-700 text-[11px] font-bold text-white cursor-pointer transition"
-                  >
-                    Buy → {st.isReserveLot ? 'Reserve Lot' : st.name.split('—')[0].trim()}
-                  </button>
-                ))}
-              </div>
+              <button
+                onClick={() => onOpenMarketPurchase(item)}
+                className="w-full py-2.5 px-3 rounded-xl bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/50 text-xs font-extrabold text-white flex items-center justify-center gap-2 cursor-pointer transition shadow"
+              >
+                <Icons.ShoppingCart className="w-3.5 h-3.5" />
+                <span>Purchase / Replace Apparatus...</span>
+              </button>
             </div>
           ))}
         </div>

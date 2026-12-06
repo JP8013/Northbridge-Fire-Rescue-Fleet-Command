@@ -127,11 +127,19 @@ export default function FleetTimelineView({
     };
   }, [fleet, buildQueue, monthIndex, currentYear]);
 
-  // Categories currently covered by an incoming order in buildQueue
+  // Categories & specific units currently covered by an incoming order in buildQueue
   const queuedCategoryGroups = useMemo(() => {
     const set = new Set();
     buildQueue.forEach((b) => set.add(getApparatusTypeGroup(b.category)));
     return set;
+  }, [buildQueue]);
+
+  const replacementOrderByUnitId = useMemo(() => {
+    const map = {};
+    buildQueue.forEach((b) => {
+      if (b.replacesUnitId) map[b.replacesUnitId] = b;
+    });
+    return map;
   }, [buildQueue]);
 
   // Build unified normalized rows (Owned Fleet + Factory Build Queue)
@@ -145,9 +153,11 @@ export default function FleetTimelineView({
       const runs = estimateUnitRunsFallback(u, currentYear);
       const lease = findLeaseForItem({ ...u, isOrder: false }, leases);
 
+      const incomingReplacement = replacementOrderByUnitId[u.id] || null;
       const needsPlanReplacement =
         u.role === 'Frontline' &&
         (age >= frontlineLimit || age >= retireLimit - 3) &&
+        !incomingReplacement &&
         !queuedCategoryGroups.has(group);
 
       const etaMonths =
@@ -185,6 +195,7 @@ export default function FleetTimelineView({
         loanedTo: u.loanedTo || null,
         etaMonths,
         lease,
+        incomingReplacement,
         needsPlanReplacement
       };
     });
@@ -283,6 +294,7 @@ export default function FleetTimelineView({
     monthIndex,
     stationById,
     queuedCategoryGroups,
+    replacementOrderByUnitId,
     typeFilter,
     statusFilter,
     stationFilter,
@@ -525,6 +537,12 @@ export default function FleetTimelineView({
                           Refurbed
                         </span>
                       )}
+                      {row.isOrder && row.order.replacesCallsign && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-500/40 text-cyan-200 font-bold">
+                          Replacing {row.order.replacesCallsign} →{' '}
+                          {row.order.replaceDisposition === 'auction' ? 'Auction' : 'Reserve'}
+                        </span>
+                      )}
                     </div>
 
                     <div className="text-[11px] text-slate-400">
@@ -552,13 +570,19 @@ export default function FleetTimelineView({
                         </span>
                       )}
 
+                      {row.incomingReplacement && (
+                        <span className="px-2 py-0.5 rounded-md bg-cyan-950/60 border border-cyan-500/45 text-[10px] font-bold text-cyan-200">
+                          Replacement Ordered ({row.incomingReplacement.monthsRemaining}m)
+                        </span>
+                      )}
+
                       {row.needsPlanReplacement && (
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
-                            onPlanReplacement(row.category);
+                            onPlanReplacement(row.category, row.id);
                           }}
-                          title="Open Procurement Spec Builder for this apparatus type"
+                          title="Open Procurement Spec Builder targeting this apparatus for replacement"
                           className="px-2 py-0.5 rounded-md bg-rose-950/70 hover:bg-rose-800 border border-rose-500/50 text-[10px] font-extrabold text-rose-200 flex items-center gap-1 cursor-pointer transition"
                         >
                           <Icons.Alert className="w-3 h-3 text-rose-400" />

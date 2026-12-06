@@ -4,28 +4,86 @@ import { computeOemStandardization, isFireApparatus } from './standardization.js
 
 export const getUsableBays = (st) => Math.max(0, st.bays - (st.construction?.disruptedBays || 0));
 
-export function checkStationCapacity({ st, category, fleet, buildQueue, excludeUnitId = null, includeQueue = true }) {
-  if (!st) return { ok: false, reason: 'Invalid station.' };
+export function getApparatusTypeGroup(category) {
+  if (category === 'ambulance') return 'ambulance';
+  if (isAerial(category)) return 'aerial';
+  if (isHeavyRescue(category)) return 'heavy-rescue';
+  return 'engine';
+}
+
+export function getStationOccupancy({ st, fleet, buildQueue = [], excludeUnitId = null, includeQueue = true }) {
+  if (!st) {
+    return {
+      usable: 0,
+      fleetHere: [],
+      queuedNetHere: [],
+      usedBays: 0,
+      openBays: 0,
+      usedAerialBays: 0,
+      openAerialBays: 0
+    };
+  }
   const usable = getUsableBays(st);
   const fleetHere = fleet.filter((u) => u.stationId === st.id && u.id !== excludeUnitId);
-  const queuedHere = includeQueue ? buildQueue.filter((b) => b.stationId === st.id) : [];
+  const fleetHereById = new Map(fleetHere.map((u) => [u.id, u]));
 
-  if (fleetHere.length + queuedHere.length >= usable) {
+  const queuedAtSt = includeQueue ? buildQueue.filter((b) => b.stationId === st.id) : [];
+  // An incoming order that replaces a unit currently parked at this station reuses that unit's bay.
+  const queuedNetHere = queuedAtSt.filter(
+    (b) => !(b.replacesUnitId && fleetHereById.has(b.replacesUnitId))
+  );
+  const queuedReplacingHere = queuedAtSt.filter(
+    (b) => b.replacesUnitId && fleetHereById.has(b.replacesUnitId)
+  );
+
+  const usedBays = fleetHere.length + queuedNetHere.length;
+  const openBays = Math.max(0, usable - usedBays);
+
+  let usedAerialBays = 0;
+  let openAerialBays = 0;
+  if (st.isReserveLot) {
+    usedAerialBays = 0;
+    openAerialBays = openBays;
+  } else {
+    const parkedAerials = fleetHere.filter((u) => isAerial(u.category)).length;
+    const netQueuedAerials = queuedNetHere.filter((b) => isAerial(b.category)).length;
+    // If a queued replacement is an Aerial replacing a non-Aerial at this station, it reserves 1 extra aerial bay.
+    const upgradeToAerialCount = queuedReplacingHere.filter((b) => {
+      const target = fleetHereById.get(b.replacesUnitId);
+      return isAerial(b.category) && target && !isAerial(target.category);
+    }).length;
+    usedAerialBays = parkedAerials + netQueuedAerials + upgradeToAerialCount;
+    openAerialBays = Math.max(0, st.aerialBays - usedAerialBays);
+  }
+
+  return {
+    usable,
+    fleetHere,
+    queuedNetHere,
+    usedBays,
+    openBays,
+    usedAerialBays,
+    openAerialBays
+  };
+}
+
+export function checkStationCapacity({ st, category, fleet, buildQueue, excludeUnitId = null, includeQueue = true }) {
+  if (!st) return { ok: false, reason: 'Invalid station.' };
+  const occ = getStationOccupancy({ st, fleet, buildQueue, excludeUnitId, includeQueue });
+
+  if (occ.usedBays >= occ.usable) {
     return {
       ok: false,
       reason: st.construction?.disruptedBays
-        ? `${st.name} has a bay closed for construction (${fleetHere.length + queuedHere.length}/${usable} open).`
-        : queuedHere.length > 0
-        ? `${st.name} has no open bays (${fleetHere.length} parked + ${queuedHere.length} on order / ${usable} bays).`
-        : `${st.name} has no open bays (${fleetHere.length + queuedHere.length}/${usable}).`
+        ? `${st.name} has a bay closed for construction (${occ.usedBays}/${occ.usable} open).`
+        : occ.queuedNetHere.length > 0
+        ? `${st.name} has no open bays (${occ.fleetHere.length} parked + ${occ.queuedNetHere.length} on order / ${occ.usable} bays).`
+        : `${st.name} has no open bays (${occ.usedBays}/${occ.usable}).`
     };
   }
 
   if (isAerial(category) && !st.isReserveLot) {
-    const aerialCount =
-      fleetHere.filter((u) => isAerial(u.category)).length +
-      queuedHere.filter((b) => isAerial(b.category)).length;
-    if (aerialCount >= st.aerialBays) {
+    if (occ.usedAerialBays >= st.aerialBays) {
       return {
         ok: false,
         reason: `${st.name} needs an open Aerial-Sized Bay to house a Ladder/Tower (currently ${st.aerialBays} aerial bay${st.aerialBays === 1 ? '' : 's'}). Use Manage Station or park in the Reserve Lot.`
@@ -33,6 +91,169 @@ export function checkStationCapacity({ st, category, fleet, buildQueue, excludeU
     }
   }
   return { ok: true };
+}
+
+export function checkReplacementTargetCompatibility({ targetUnit, newCategory, stations, fleet, buildQueue = [] }) {
+  if (!targetUnit) return { ok: false, code: 'missing', reason: 'Select an existing apparatus to replace.' };
+  if (targetUnit.status === 'On Loan') {
+    return {
+      ok: false,
+      code: 'on-loan',
+      reason: `${targetUnit.callsign} is currently On Loan (${targetUnit.loanMonths}m left) and cannot be scheduled for replacement.`
+    };
+  }
+  const existingReplacement = buildQueue.find((b) => b.replacesUnitId === targetUnit.id);
+  if (existingReplacement) {
+    return {
+      ok: false,
+      code: 'already-replacing',
+      reason: `${targetUnit.callsign} is already being replaced by ${existingReplacement.callsign} (${existingReplacement.monthsRemaining}m left).`
+    };
+  }
+  const st = stations.find((s) => s.id === targetUnit.stationId);
+  if (!st) return { ok: false, code: 'invalid-station', reason: 'Target apparatus has an invalid station.' };
+
+  if (isAerial(newCategory) && !st.isReserveLot && !isAerial(targetUnit.category)) {
+    const occ = getStationOccupancy({ st, fleet, buildQueue, includeQueue: true });
+    if (occ.openAerialBays <= 0) {
+      return {
+        ok: false,
+        code: 'needs-aerial-bay',
+        reason: `${st.name.split('—')[0].trim()} needs an open Aerial-Sized Bay to replace ${targetUnit.callsign} with a Ladder/Tower.`
+      };
+    }
+  }
+  return { ok: true, station: st };
+}
+
+export function validatePurchaseAssignments({
+  assignments,
+  category,
+  stations,
+  fleet,
+  buildQueue = [],
+  isImmediate = false
+}) {
+  const unitErrors = assignments.map(() => null);
+  const addBaysByStation = {};
+  const addAerialByStation = {};
+  const seenTargets = new Set();
+  let immediateReserveDemotions = 0;
+
+  assignments.forEach((slot, idx) => {
+    const cs = String(slot.callsign || '').trim();
+    if (!cs) {
+      unitErrors[idx] = 'Enter a unit callsign.';
+      return;
+    }
+
+    if (slot.mode === 'replace') {
+      if (!slot.targetUnitId) {
+        unitErrors[idx] = 'Select an existing apparatus to replace.';
+        return;
+      }
+      if (seenTargets.has(slot.targetUnitId)) {
+        unitErrors[idx] = 'This apparatus is already selected by another unit in this order.';
+        return;
+      }
+      seenTargets.add(slot.targetUnitId);
+
+      const targetUnit = fleet.find((u) => u.id === slot.targetUnitId);
+      const compat = checkReplacementTargetCompatibility({
+        targetUnit,
+        newCategory: category,
+        stations,
+        fleet,
+        buildQueue
+      });
+      if (!compat.ok) {
+        unitErrors[idx] = compat.reason;
+        return;
+      }
+
+      const st = compat.station;
+      if (isAerial(category) && !st.isReserveLot && !isAerial(targetUnit.category)) {
+        addAerialByStation[st.id] = (addAerialByStation[st.id] || 0) + 1;
+      }
+
+      if (slot.oldDisposition === 'reserve') {
+        if (st.isReserveLot) {
+          // Replacing a unit already in Reserve Lot and keeping it in Reserve Lot needs +1 Reserve Lot space
+          if (isImmediate) immediateReserveDemotions += 1;
+        } else if (isImmediate) {
+          immediateReserveDemotions += 1;
+        }
+      }
+    } else {
+      const st = stations.find((s) => s.id === slot.stationId);
+      if (!st) {
+        unitErrors[idx] = 'Select a destination station.';
+        return;
+      }
+      addBaysByStation[st.id] = (addBaysByStation[st.id] || 0) + 1;
+      if (isAerial(category) && !st.isReserveLot) {
+        addAerialByStation[st.id] = (addAerialByStation[st.id] || 0) + 1;
+      }
+    }
+  });
+
+  // Account for immediate demotions into Reserve Lot
+  const reserveLot = stations.find((s) => s.isReserveLot);
+  if (isImmediate && immediateReserveDemotions > 0 && reserveLot) {
+    addBaysByStation[reserveLot.id] = (addBaysByStation[reserveLot.id] || 0) + immediateReserveDemotions;
+  }
+
+  const stationIssues = [];
+  Object.entries(addBaysByStation).forEach(([stId, addCount]) => {
+    const st = stations.find((s) => s.id === stId);
+    if (!st) return;
+    const occ = getStationOccupancy({ st, fleet, buildQueue, includeQueue: true });
+    if (addCount > occ.openBays) {
+      const shortName = st.isReserveLot ? 'Reserve Lot' : st.name.split('—')[0].trim();
+      const msg = st.isReserveLot
+        ? `Reserve Lot only has ${occ.openBays} open space${occ.openBays === 1 ? '' : 's'} (need ${addCount}). Choose Auto-Auction or free a Reserve Lot space.`
+        : `${shortName} only has ${occ.openBays} open bay${occ.openBays === 1 ? '' : 's'} (need ${addCount}). Switch to Replace Existing Rig or pick another station.`;
+      stationIssues.push({ stationId: stId, reason: msg });
+      assignments.forEach((slot, idx) => {
+        if (unitErrors[idx]) return;
+        if (slot.mode === 'add' && slot.stationId === stId) {
+          unitErrors[idx] = msg;
+        } else if (isImmediate && slot.mode === 'replace' && slot.oldDisposition === 'reserve' && st.isReserveLot) {
+          unitErrors[idx] = msg;
+        }
+      });
+    }
+  });
+
+  Object.entries(addAerialByStation).forEach(([stId, addAerial]) => {
+    const st = stations.find((s) => s.id === stId);
+    if (!st || st.isReserveLot) return;
+    const occ = getStationOccupancy({ st, fleet, buildQueue, includeQueue: true });
+    if (addAerial > occ.openAerialBays) {
+      const shortName = st.name.split('—')[0].trim();
+      const msg = `${shortName} only has ${occ.openAerialBays} open Aerial-Sized bay${occ.openAerialBays === 1 ? '' : 's'} (need ${addAerial}).`;
+      stationIssues.push({ stationId: stId, reason: msg });
+      assignments.forEach((slot, idx) => {
+        if (unitErrors[idx]) return;
+        if (slot.mode === 'add' && slot.stationId === stId) {
+          unitErrors[idx] = msg;
+        } else if (slot.mode === 'replace') {
+          const target = fleet.find((u) => u.id === slot.targetUnitId);
+          if (target && target.stationId === stId && !isAerial(target.category)) {
+            unitErrors[idx] = msg;
+          }
+        }
+      });
+    }
+  });
+
+  const firstUnitErr = unitErrors.find(Boolean);
+  const reason = firstUnitErr || stationIssues[0]?.reason || '';
+  return {
+    ok: !reason,
+    reason,
+    unitErrors
+  };
 }
 
 export function validateMultiUnitStationAssignments({ stationIds, category, stations, fleet, buildQueue }) {
@@ -130,27 +351,37 @@ export function getDirectiveProgress({ directive, stations, fleet }) {
   return { bayReady, unitReady, canClaim: !directive.claimed && bayReady && unitReady };
 }
 
-export function getNextAvailableCallsign(category, fleet = [], buildQueue = []) {
+export function getNextAvailableCallsign(category, fleet = [], buildQueue = [], extraUsedCallsigns = []) {
   const prefix =
     category === 'ambulance'
       ? 'Medic'
+      : category === 'tower-ladder'
+      ? 'Tower'
       : isAerial(category)
       ? 'Ladder'
       : isHeavyRescue(category)
       ? 'Rescue'
       : 'Engine';
 
-  const existing = [...fleet, ...buildQueue];
-  const pattern = new RegExp(`^${prefix}\\s+(\\d+)`, 'i');
-  let maxNum = 0;
-  existing.forEach((item) => {
-    const m = String(item.callsign || '').trim().match(pattern);
+  const existingCallsigns = [
+    ...fleet.map((item) => item.callsign),
+    ...buildQueue.map((item) => item.callsign),
+    ...extraUsedCallsigns
+  ];
+  const pattern = new RegExp(`^${prefix}\\s+(\\d+)\\b`, 'i');
+  const usedNumbers = new Set();
+  existingCallsigns.forEach((cs) => {
+    const m = String(cs || '').trim().match(pattern);
     if (m) {
       const n = parseInt(m[1], 10);
-      if (n > maxNum) maxNum = n;
+      if (n > 0) usedNumbers.add(n);
     }
   });
-  return `${prefix} ${maxNum + 1}`;
+  let nextNum = 1;
+  while (usedNumbers.has(nextNum)) {
+    nextNum += 1;
+  }
+  return `${prefix} ${nextNum}`;
 }
 
 export function getSalvageValue(u, currentYear) {

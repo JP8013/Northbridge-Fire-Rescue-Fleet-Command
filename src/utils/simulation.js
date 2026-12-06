@@ -1,6 +1,12 @@
 import { BREAKDOWN_CATALOG } from '../data/apparatus.js';
 import { MONTHS } from '../data/constants.js';
 import { fmtMoney, fmtShortMoney, isAerial, isHeavyRescue } from './format.js';
+import {
+  checkStationCapacity,
+  getNextAvailableCallsign,
+  getSalvageValue,
+  getUsableBays
+} from './fleet.js';
 import { generateMarketListings } from './market.js';
 import { computeOemStandardization, isFireApparatus } from './standardization.js';
 import {
@@ -303,17 +309,59 @@ export function advanceMonthSimulation({
 
   let finalFleet = updatedFleet.filter((u) => !condemnedIds.has(u.id));
 
-  // 4. Advance Factory Build Queue & Deliver Finished Rigs
+  // 4. Advance Factory Build Queue & Deliver Finished Rigs (Including Scheduled Replacements)
   const remainingQueue = [];
+  const deliveredRemovedIds = new Set();
   buildQueue.forEach((order) => {
     const rem = order.monthsRemaining - 1;
     if (rem <= 0) {
-      const destStation = stations.find((s) => s.id === order.stationId);
+      const reserveLot = stations.find((s) => s.isReserveLot) || null;
+      const oldUnit = order.replacesUnitId
+        ? finalFleet.find((u) => u.id === order.replacesUnitId) || null
+        : null;
+
+      let destStationId = oldUnit ? oldUnit.stationId : order.stationId;
+      let destStation = stations.find((s) => s.id === destStationId) || null;
+
+      if (oldUnit && destStation && isAerial(order.category) && !destStation.isReserveLot && !isAerial(oldUnit.category)) {
+        const cap = checkStationCapacity({
+          st: destStation,
+          category: order.category,
+          fleet: finalFleet,
+          buildQueue: [],
+          excludeUnitId: oldUnit.id,
+          includeQueue: false
+        });
+        if (!cap.ok && reserveLot) {
+          destStationId = reserveLot.id;
+          destStation = reserveLot;
+        }
+      } else if (!oldUnit && destStation) {
+        const cap = checkStationCapacity({
+          st: destStation,
+          category: order.category,
+          fleet: finalFleet,
+          buildQueue: [],
+          includeQueue: false
+        });
+        if (!cap.ok && reserveLot) {
+          destStationId = reserveLot.id;
+          destStation = reserveLot;
+        }
+      }
+
+      const assignedRole =
+        destStation?.isReserveLot
+          ? 'Reserve'
+          : oldUnit && destStationId === oldUnit.stationId
+          ? oldUnit.role
+          : 'Frontline';
+
       const newUnit = {
         id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         callsign: order.callsign,
-        stationId: order.stationId,
-        role: destStation?.isReserveLot ? 'Reserve' : 'Frontline',
+        stationId: destStationId,
+        role: assignedRole,
         status: 'Active',
         repairMonths: 0,
         breakdownTitle: null,
@@ -335,7 +383,111 @@ export function advanceMonthSimulation({
         maintFactor: order.maintFactor,
         refurbished: false
       };
-      finalFleet.push(newUnit);
+
+      if (oldUnit) {
+        const sameCs =
+          String(newUnit.callsign || '').trim().toLowerCase() ===
+          String(oldUnit.callsign || '').trim().toLowerCase();
+
+        if (oldUnit.status === 'On Loan') {
+          const renamed = sameCs
+            ? getNextAvailableCallsign(oldUnit.category, [...finalFleet, newUnit], remainingQueue)
+            : oldUnit.callsign;
+          finalFleet = finalFleet.map((u) =>
+            u.id === oldUnit.id
+              ? {
+                  ...u,
+                  stationId: reserveLot ? reserveLot.id : u.stationId,
+                  role: 'Reserve',
+                  callsign: renamed
+                }
+              : u
+          );
+          finalFleet.push(newUnit);
+          newEvents.push(
+            `DELIVERY & REPLACEMENT: ${order.brand} ${order.model} (${order.callsign}) replaced ${oldUnit.callsign} at ${destStation?.name || 'station'}; loaned rig reassigned to Reserve Lot${renamed !== oldUnit.callsign ? ` as ${renamed}` : ''}.`
+          );
+        } else if (order.replaceDisposition === 'auction') {
+          const salvage = getSalvageValue(oldUnit, nextYear);
+          nextCap += salvage;
+          deliveredRemovedIds.add(oldUnit.id);
+          finalFleet = finalFleet.filter((u) => u.id !== oldUnit.id);
+          newlyRetired.push({
+            id: oldUnit.id,
+            callsign: oldUnit.callsign,
+            year: oldUnit.year,
+            brand: oldUnit.brand,
+            model: oldUnit.model,
+            category: oldUnit.category,
+            disposition: 'Auctioned',
+            retiredDate: nextMonthLabel,
+            retiredMonthIndex: nextMonthIdx,
+            finalMileage: oldUnit.mileage || 0,
+            finalRuns: estimateUnitRunsFallback(oldUnit, nextYear),
+            finalCondition: Math.round(oldUnit.condition || 0),
+            refurbished: Boolean(oldUnit.refurbished),
+            proceeds: salvage,
+            buyerOrReason: `Replaced by ${newUnit.callsign} (Surplus Auction)`
+          });
+          finalFleet.push(newUnit);
+          newEvents.push(
+            `DELIVERY & REPLACEMENT: ${order.brand} ${order.model} (${order.callsign}) replaced ${oldUnit.callsign} at ${destStation?.name || 'station'}; old rig auto-auctioned for +${fmtMoney(salvage)}!`
+          );
+        } else {
+          // Move old rig to Reserve Lot (fallback to auto-auction if Reserve Lot is full)
+          const reserveUsed = reserveLot
+            ? finalFleet.filter((u) => u.stationId === reserveLot.id && u.id !== oldUnit.id).length
+            : 999;
+          const reserveHasSpace = reserveLot && reserveUsed < getUsableBays(reserveLot);
+
+          if (reserveHasSpace) {
+            const renamed = sameCs
+              ? getNextAvailableCallsign(oldUnit.category, [...finalFleet, newUnit], remainingQueue)
+              : oldUnit.callsign;
+            finalFleet = finalFleet.map((u) =>
+              u.id === oldUnit.id
+                ? { ...u, stationId: reserveLot.id, role: 'Reserve', callsign: renamed }
+                : u
+            );
+            finalFleet.push(newUnit);
+            newEvents.push(
+              `DELIVERY & REPLACEMENT: ${order.brand} ${order.model} (${order.callsign}) replaced ${oldUnit.callsign} at ${destStation?.name || 'station'}; old rig moved to Reserve Lot${renamed !== oldUnit.callsign ? ` as ${renamed}` : ''}!`
+            );
+          } else {
+            const salvage = getSalvageValue(oldUnit, nextYear);
+            nextCap += salvage;
+            deliveredRemovedIds.add(oldUnit.id);
+            finalFleet = finalFleet.filter((u) => u.id !== oldUnit.id);
+            newlyRetired.push({
+              id: oldUnit.id,
+              callsign: oldUnit.callsign,
+              year: oldUnit.year,
+              brand: oldUnit.brand,
+              model: oldUnit.model,
+              category: oldUnit.category,
+              disposition: 'Auctioned',
+              retiredDate: nextMonthLabel,
+              retiredMonthIndex: nextMonthIdx,
+              finalMileage: oldUnit.mileage || 0,
+              finalRuns: estimateUnitRunsFallback(oldUnit, nextYear),
+              finalCondition: Math.round(oldUnit.condition || 0),
+              refurbished: Boolean(oldUnit.refurbished),
+              proceeds: salvage,
+              buyerOrReason: `Replaced by ${newUnit.callsign} (Reserve Lot Full — Auto-Auctioned)`
+            });
+            finalFleet.push(newUnit);
+            newEvents.push(
+              `DELIVERY & REPLACEMENT: ${order.brand} ${order.model} (${order.callsign}) replaced ${oldUnit.callsign} at ${destStation?.name || 'station'}; Reserve Lot full so old rig auto-auctioned for +${fmtMoney(salvage)}!`
+            );
+          }
+        }
+      } else {
+        finalFleet.push(newUnit);
+        newEvents.push(
+          `DELIVERY: Brand-new ${order.brand} ${order.model} (${order.callsign}) delivered to ${destStation?.name || 'station'}!`
+        );
+      }
+
       // Link delivered unit ID onto any matching active lease
       updatedLeases = updatedLeases.map((l) => {
         if (Array.isArray(l.orderIds) && l.orderIds.includes(order.id)) {
@@ -347,9 +499,6 @@ export function advanceMonthSimulation({
         }
         return l;
       });
-      newEvents.push(
-        `DELIVERY: Brand-new ${order.brand} ${order.model} (${order.callsign}) delivered to ${destStation?.name || 'station'}!`
-      );
     } else {
       remainingQueue.push({ ...order, monthsRemaining: rem });
     }
@@ -465,7 +614,7 @@ export function advanceMonthSimulation({
   // 8b. Decrement Active Temporary Effects & Expire Completed Ones
   const updatedEffects = [];
   activeEffects.forEach((eff) => {
-    if (eff.type === 'recall-risk' && condemnedIds.has(eff.unitId)) return;
+    if (eff.type === 'recall-risk' && (condemnedIds.has(eff.unitId) || deliveredRemovedIds.has(eff.unitId))) return;
     const rem = (eff.monthsLeft || 1) - 1;
     if (rem <= 0) {
       newEvents.push(`EFFECT ENDED: ${eff.label} has expired.`);

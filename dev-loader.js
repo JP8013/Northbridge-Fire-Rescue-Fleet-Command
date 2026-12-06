@@ -35,7 +35,7 @@
     }
 
     const promise = (async () => {
-      const response = await fetch(absUrl);
+      const response = await fetch(absUrl, { cache: 'no-cache' });
       if (!response.ok) {
         throw new Error(`Failed to load ${absUrl} (HTTP ${response.status})`);
       }

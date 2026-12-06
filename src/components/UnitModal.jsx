@@ -19,6 +19,7 @@ export default function UnitModal({
   currentYear,
   stations,
   isDecisionTarget = false,
+  incomingReplacement = null,
   showUnitLiveryEditor,
   setShowUnitLiveryEditor,
   onClose,
@@ -97,6 +98,19 @@ export default function UnitModal({
               <span>
                 <strong>On Mutual Aid Loan ({unit.loanMonths}m remaining):</strong>{' '}
                 Loaned to {unit.loanedTo || 'neighboring town'}. Home bay reserved until return.
+              </span>
+            </div>
+          )}
+
+          {incomingReplacement && (
+            <div className="bg-cyan-950/55 border border-cyan-500/50 rounded-xl p-2.5 text-cyan-100 flex items-center gap-2">
+              <Icons.Refresh className="w-4 h-4 text-cyan-400 shrink-0" />
+              <span>
+                <strong>Replacement On Order ({incomingReplacement.monthsRemaining}m remaining):</strong>{' '}
+                {incomingReplacement.brand} {incomingReplacement.model} ({incomingReplacement.callsign}) will take this slot and{' '}
+                {incomingReplacement.replaceDisposition === 'auction'
+                  ? 'auto-auction this rig on delivery'
+                  : 'move this rig to Reserve Lot'}.
               </span>
             </div>
           )}

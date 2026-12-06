@@ -2,7 +2,7 @@ import React from 'react';
 import { Icons } from './Icons.jsx';
 import { STATION_PROJECTS } from '../data/stations.js';
 import { fmtMoney, fmtShortMoney } from '../utils/format.js';
-import { getUsableBays } from '../utils/fleet.js';
+import { getStationOccupancy } from '../utils/fleet.js';
 
 export default function StationModal({
   station,
@@ -16,9 +16,9 @@ export default function StationModal({
 }) {
   if (!station) return null;
 
-  const unitsHere = fleet.filter((u) => u.stationId === station.id);
-  const queuedHere = buildQueue.filter((b) => b.stationId === station.id);
-  const usableBays = getUsableBays(station);
+  const occ = getStationOccupancy({ st: station, fleet, buildQueue, includeQueue: true });
+  const unitsHere = occ.fleetHere;
+  const usableBays = occ.usable;
   const projectIds = station.isReserveLot
     ? ['expand-lot']
     : ['upgrade-aerial', 'add-standard', 'add-aerial'];
@@ -62,7 +62,7 @@ export default function StationModal({
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
               <span className="text-[10px] uppercase text-slate-400 font-bold block">Currently Used</span>
               <span className="text-sm font-extrabold text-sky-400">
-                {unitsHere.length + queuedHere.length} / {usableBays} Open
+                {occ.usedBays} / {usableBays} Open
               </span>
             </div>
           </div>
@@ -111,7 +111,7 @@ export default function StationModal({
                     : station.bays >= station.maxBays;
                 const needsBayCleared =
                   proj.disruptedBays > 0 &&
-                  unitsHere.length + queuedHere.length > station.bays - proj.disruptedBays;
+                  occ.usedBays > station.bays - proj.disruptedBays;
 
                 return (
                   <div

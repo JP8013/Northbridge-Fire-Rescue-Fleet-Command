@@ -18,12 +18,11 @@ import {
   getOverhaulCost,
   getRefurbCost,
   getSalvageValue,
-  getUsableBays,
-  validateMultiUnitStationAssignments
+  getStationOccupancy,
+  validatePurchaseAssignments
 } from './utils/fleet.js';
 import {
   computeOemStandardization,
-  generateIncrementedCallsigns,
   isFireApparatus,
   normalizeFireBrand
 } from './utils/standardization.js';
@@ -51,6 +50,7 @@ import UnitModal from './components/UnitModal.jsx';
 import LiveryModal from './components/LiveryModal.jsx';
 import SaveModal from './components/SaveModal.jsx';
 import DecisionModal from './components/DecisionModal.jsx';
+import PurchaseAssignmentModal from './components/PurchaseAssignmentModal.jsx';
 
 export default function App() {
   // Core Simulation State
@@ -112,11 +112,10 @@ export default function App() {
   const [builderPump, setBuilderPump] = useState(1500);
   const [builderTank, setBuilderTank] = useState(750);
   const [builderBody, setBuilderBody] = useState('alum');
-  const [builderStation, setBuilderStation] = useState('st1');
-  const [builderCallsign, setBuilderCallsign] = useState('Engine 5');
   const [builderQuantity, setBuilderQuantity] = useState(1);
-  const [builderUnitStations, setBuilderUnitStations] = useState(['st1']);
   const [builderPayment, setBuilderPayment] = useState('lease'); // outright | lease
+  const [purchaseRequest, setPurchaseRequest] = useState(null);
+  const [preferredReplaceUnitId, setPreferredReplaceUnitId] = useState(null);
   const [grantUnitId, setGrantUnitId] = useState('');
 
   const currentYear = 2026 + Math.floor(monthIndex / 12);
@@ -273,6 +272,8 @@ export default function App() {
     setLogs(Array.isArray(data.logs) && data.logs.length > 0 ? data.logs : ['Loaded saved Northbridge career.']);
     setSelectedUnitId(null);
     setManagingStationId(null);
+    setPurchaseRequest(null);
+    setPreferredReplaceUnitId(null);
     setLastSavedAt(data.savedAt || new Date().toISOString());
   };
 
@@ -451,6 +452,8 @@ export default function App() {
     setLogs([INITIAL_LOG_MESSAGE]);
     setSelectedUnitId(null);
     setManagingStationId(null);
+    setPurchaseRequest(null);
+    setPreferredReplaceUnitId(null);
     setConfirmReset(false);
     setExportedSaveCode('');
     setShowSaveModal(false);
@@ -493,63 +496,6 @@ export default function App() {
       : isSameMonthBrandBundle
       ? `Same-month ${selectedBrandNorm} bundle active`
       : null;
-
-  const builderCallsigns = useMemo(
-    () =>
-      generateIncrementedCallsigns(
-        builderCallsign,
-        effectiveBuilderQty,
-        `${selectedModel.categoryLabel} ${fleet.length + buildQueue.length + 1}`
-      ),
-    [builderCallsign, effectiveBuilderQty, selectedModel.categoryLabel, fleet.length, buildQueue.length]
-  );
-
-  // Sync per-unit station selections whenever quantity or primary station updates
-  useEffect(() => {
-    setBuilderUnitStations((prev) => {
-      if (effectiveBuilderQty === 1) return [builderStation];
-      const next = [];
-      const usedCounts = {};
-      stations.forEach((st) => {
-        usedCounts[st.id] =
-          fleet.filter((u) => u.stationId === st.id).length +
-          buildQueue.filter((b) => b.stationId === st.id).length;
-      });
-      const reserveLot = stations.find((s) => s.isReserveLot);
-
-      for (let i = 0; i < effectiveBuilderQty; i++) {
-        let pick = prev[i] || builderStation;
-        const stObj = stations.find((s) => s.id === pick);
-        const usable = stObj ? getUsableBays(stObj) : 0;
-        if (!prev[i] && stObj && usedCounts[pick] >= usable && reserveLot) {
-          pick = reserveLot.id;
-        }
-        next.push(pick);
-        usedCounts[pick] = (usedCounts[pick] || 0) + 1;
-      }
-      return next;
-    });
-  }, [effectiveBuilderQty, builderStation, stations, fleet, buildQueue]);
-
-  const activeUnitStations = useMemo(
-    () =>
-      effectiveBuilderQty === 1
-        ? [builderStation]
-        : Array.from({ length: effectiveBuilderQty }, (_, i) => builderUnitStations[i] || builderStation),
-    [effectiveBuilderQty, builderStation, builderUnitStations]
-  );
-
-  const builderStationValidation = useMemo(
-    () =>
-      validateMultiUnitStationAssignments({
-        stationIds: activeUnitStations,
-        category: selectedModel.category,
-        stations,
-        fleet,
-        buildQueue
-      }),
-    [activeUnitStations, selectedModel.category, stations, fleet, buildQueue]
-  );
 
   const supplyCrunchActive = useMemo(
     () => activeEffects.some((e) => e.type === 'supply-crunch'),
@@ -1059,124 +1005,177 @@ export default function App() {
     notify(`${dec.title}: ${outcomeSummary}`, tone);
   };
 
-  // Procurement & Fleet Actions
-  const handleChangeUnitStation = (index, stationId) => {
-    setBuilderUnitStations((prev) => {
-      const copy = [...prev];
-      copy[index] = stationId;
-      return copy;
-    });
-  };
-
-  const handlePlaceCustomOrder = () => {
+  // Procurement & Fleet Purchase / Replacement Actions
+  const handleOpenCustomPurchaseModal = () => {
     if (!builderModelId) {
       notify('Select an apparatus type and brand first.', 'error');
       return;
     }
-    if (!builderStationValidation.ok) {
-      notify(builderStationValidation.reason, 'error');
-      return;
-    }
-
-    const upfront = builderPayment === 'lease' ? builderQuote.downPayment : builderQuote.totalCost;
-    if (capitalFund < upfront) {
-      notify(`Insufficient Capital Fund! Need ${fmtMoney(upfront)} upfront.`, 'error');
-      return;
-    }
-
-    setCapitalFund((c) => c - upfront);
-
-    const nowTs = Date.now();
-    const newOrders = builderCallsigns.map((cs, idx) => ({
-      id: `ord-${nowTs}-${idx}`,
-      callsign: cs,
-      stationId: activeUnitStations[idx] || builderStation,
-      modelId: selectedModel.id,
-      brand: selectedModel.brand,
-      model: selectedModel.model,
-      category: selectedModel.category,
-      totalMonths: builderQuote.totalBuildMonths,
-      monthsRemaining: builderQuote.totalBuildMonths,
-      totalCost: builderQuote.perUnitFinalCost,
-      paymentType: builderPayment === 'lease' ? '7-Yr Lease' : 'Outright Capital',
-      pumpGpm: selectedModel.category === 'ambulance' || isHeavyRescue(selectedModel.category) ? undefined : builderPump,
-      tankGal: isEngine(selectedModel.category) ? builderTank : undefined,
-      aerialHeight: selectedModel.aerialHeight,
-      cabStyle: builderQuote.cabLabel,
-      bodyMaterial: builderQuote.bodyLabel,
-      durability: builderQuote.durability,
-      maintFactor: selectedModel.maintFactor
-    }));
-
-    if (builderPayment === 'lease') {
-      const leaseLabel =
-        effectiveBuilderQty > 1
-          ? `${builderCallsigns[0]}–${builderCallsigns[builderCallsigns.length - 1]} (${effectiveBuilderQty}x ${selectedModel.brand})`
-          : `${builderCallsigns[0] || selectedModel.model} (${selectedModel.brand})`;
-      setLeases((prev) => [
-        ...prev,
-        {
-          id: `ls-${nowTs}`,
-          label: leaseLabel,
-          annualPayment: builderQuote.annualLeasePayment,
-          yearsLeft: 7,
-          orderIds: newOrders.map((o) => o.id),
-          unitIds: [],
-          callsigns: [...builderCallsigns],
-          unitCount: effectiveBuilderQty
-        }
-      ]);
-    }
-
-    setBuildQueue((q) => [...q, ...newOrders]);
-
-    if (isSelectedFire && selectedBrandNorm) {
-      setMonthlyOrderedBrands((prev) => (prev.includes(selectedBrandNorm) ? prev : [...prev, selectedBrandNorm]));
-    }
-
-    const discountNotes = [];
-    if (builderQuote.loyaltyDiscountPct > 0) {
-      discountNotes.push(`${builderLoyaltyInfo.tierLabel} -${builderQuote.loyaltyDiscountPct}% OEM loyalty`);
-    }
-    if (builderQuote.bundleDiscountPct > 0) {
-      discountNotes.push(
-        effectiveBuilderQty >= 2 ? '-5% multi-unit bundle' : `-5% same-month ${selectedBrandNorm} bundle`
-      );
-    }
-    const discountSuffix =
-      discountNotes.length > 0
-        ? ` [${discountNotes.join(' + ')} = -${builderQuote.totalDiscountPct}% / saved ${fmtMoney(builderQuote.totalDiscountAmount)}]`
-        : '';
-
-    if (effectiveBuilderQty > 1) {
-      addLog(
-        `Multi-unit order: ${effectiveBuilderQty}x ${selectedModel.brand} ${selectedModel.model} (${builderCallsigns.join(', ')}) — ${builderQuote.totalBuildMonths}m build${discountSuffix}.`
-      );
-      notify(`Factory contract signed for ${effectiveBuilderQty} units (${builderCallsigns[0]}–${builderCallsigns[builderCallsigns.length - 1]})!`, 'success');
-    } else {
-      addLog(
-        `Ordered new ${selectedModel.brand} ${selectedModel.model} (${newOrders[0].callsign}) — ${builderQuote.totalBuildMonths}m build${discountSuffix}.`
-      );
-      notify(`Factory order placed for ${newOrders[0].callsign}!`, 'success');
-    }
-
-    setBuilderQuantity(1);
-    const nextCallsign = generateIncrementedCallsigns(builderCallsigns[builderCallsigns.length - 1], 2)[1];
-    if (nextCallsign) setBuilderCallsign(nextCallsign);
+    setPurchaseRequest({
+      kind: 'custom',
+      selectedModel,
+      builderQuote,
+      builderPayment,
+      quantity: effectiveBuilderQty,
+      preferredReplaceUnitId
+    });
   };
 
-  const handleBuyMarketListing = (listing, targetStationId) => {
-    const st = stations.find((s) => s.id === targetStationId);
-    const capCheck = checkStationCapacity({
-      st,
+  const handleOpenMarketPurchaseModal = (listing) => {
+    setPurchaseRequest({
+      kind: 'market',
+      listing,
+      preferredReplaceUnitId: null
+    });
+  };
+
+  const handleConfirmPurchase = (assignments) => {
+    if (!purchaseRequest || !Array.isArray(assignments) || assignments.length === 0) return;
+
+    if (purchaseRequest.kind === 'custom') {
+      const model = purchaseRequest.selectedModel;
+      const quote = purchaseRequest.builderQuote;
+      const payment = purchaseRequest.builderPayment;
+      const qty = assignments.length;
+
+      const validation = validatePurchaseAssignments({
+        assignments,
+        category: model.category,
+        stations,
+        fleet,
+        buildQueue,
+        isImmediate: false
+      });
+      if (!validation.ok) {
+        notify(validation.reason, 'error');
+        return;
+      }
+
+      const upfront = payment === 'lease' ? quote.downPayment : quote.totalCost;
+      if (capitalFund < upfront) {
+        notify(`Insufficient Capital Fund! Need ${fmtMoney(upfront)} upfront.`, 'error');
+        return;
+      }
+
+      setCapitalFund((c) => c - upfront);
+
+      const nowTs = Date.now();
+      const newOrders = assignments.map((slot, idx) => {
+        const target = slot.mode === 'replace' ? fleet.find((u) => u.id === slot.targetUnitId) || null : null;
+        return {
+          id: `ord-${nowTs}-${idx}`,
+          callsign: String(slot.callsign || '').trim(),
+          stationId: target ? target.stationId : slot.stationId,
+          replacesUnitId: target ? target.id : null,
+          replacesCallsign: target ? target.callsign : null,
+          replaceDisposition: target ? slot.oldDisposition || 'reserve' : null,
+          modelId: model.id,
+          brand: model.brand,
+          model: model.model,
+          category: model.category,
+          totalMonths: quote.totalBuildMonths,
+          monthsRemaining: quote.totalBuildMonths,
+          totalCost: quote.perUnitFinalCost,
+          paymentType: payment === 'lease' ? '7-Yr Lease' : 'Outright Capital',
+          pumpGpm: model.category === 'ambulance' || isHeavyRescue(model.category) ? undefined : builderPump,
+          tankGal: isEngine(model.category) ? builderTank : undefined,
+          aerialHeight: model.aerialHeight,
+          cabStyle: quote.cabLabel,
+          bodyMaterial: quote.bodyLabel,
+          durability: quote.durability,
+          maintFactor: model.maintFactor
+        };
+      });
+
+      const orderCallsigns = newOrders.map((o) => o.callsign);
+
+      if (payment === 'lease') {
+        const leaseLabel =
+          qty > 1
+            ? `${orderCallsigns[0]}–${orderCallsigns[orderCallsigns.length - 1]} (${qty}x ${model.brand})`
+            : `${orderCallsigns[0] || model.model} (${model.brand})`;
+        setLeases((prev) => [
+          ...prev,
+          {
+            id: `ls-${nowTs}`,
+            label: leaseLabel,
+            annualPayment: quote.annualLeasePayment,
+            yearsLeft: 7,
+            orderIds: newOrders.map((o) => o.id),
+            unitIds: [],
+            callsigns: orderCallsigns,
+            unitCount: qty
+          }
+        ]);
+      }
+
+      setBuildQueue((q) => [...q, ...newOrders]);
+
+      if (isFireApparatus(model.category)) {
+        const brandNorm = normalizeFireBrand(model.brand);
+        if (brandNorm) {
+          setMonthlyOrderedBrands((prev) => (prev.includes(brandNorm) ? prev : [...prev, brandNorm]));
+        }
+      }
+
+      const discountNotes = [];
+      if (quote.loyaltyDiscountPct > 0 && builderLoyaltyInfo) {
+        discountNotes.push(`${builderLoyaltyInfo.tierLabel} -${quote.loyaltyDiscountPct}% OEM loyalty`);
+      }
+      if (quote.bundleDiscountPct > 0) {
+        discountNotes.push(
+          qty >= 2 ? '-5% multi-unit bundle' : `-5% same-month ${normalizeFireBrand(model.brand)} bundle`
+        );
+      }
+      const discountSuffix =
+        discountNotes.length > 0
+          ? ` [${discountNotes.join(' + ')} = -${quote.totalDiscountPct}% / saved ${fmtMoney(quote.totalDiscountAmount)}]`
+          : '';
+
+      const replaceSummary = newOrders
+        .filter((o) => o.replacesCallsign)
+        .map((o) => `replacing ${o.replacesCallsign}`)
+        .join(', ');
+      const replaceNote = replaceSummary ? ` (${replaceSummary})` : '';
+
+      if (qty > 1) {
+        addLog(
+          `Multi-unit order: ${qty}x ${model.brand} ${model.model} (${orderCallsigns.join(', ')}) — ${quote.totalBuildMonths}m build${replaceNote}${discountSuffix}.`
+        );
+        notify(`Factory contract signed for ${qty} units (${orderCallsigns.join(', ')})!`, 'success');
+      } else {
+        addLog(
+          `Ordered new ${model.brand} ${model.model} (${newOrders[0].callsign}) — ${quote.totalBuildMonths}m build${replaceNote}${discountSuffix}.`
+        );
+        notify(
+          newOrders[0].replacesCallsign
+            ? `Factory order placed for ${newOrders[0].callsign} (replacing ${newOrders[0].replacesCallsign})!`
+            : `Factory order placed for ${newOrders[0].callsign}!`,
+          'success'
+        );
+      }
+
+      setBuilderQuantity(1);
+      setPreferredReplaceUnitId(null);
+      setPurchaseRequest(null);
+      return;
+    }
+
+    // Market Purchase (Used Municipal or Stock Demo)
+    const listing = purchaseRequest.listing;
+    const slot = assignments[0];
+    const isImmediate = (listing.deliveryMonths || 0) === 0;
+
+    const validation = validatePurchaseAssignments({
+      assignments: [slot],
       category: listing.category,
+      stations,
       fleet,
       buildQueue,
-      excludeUnitId: null,
-      includeQueue: true
+      isImmediate
     });
-    if (!capCheck.ok) {
-      notify(capCheck.reason, 'error');
+    if (!validation.ok) {
+      notify(validation.reason, 'error');
       return;
     }
     if (capitalFund < listing.price) {
@@ -1184,18 +1183,24 @@ export default function App() {
       return;
     }
 
-    setCapitalFund((c) => c - listing.price);
+    const callsign = String(slot.callsign || '').trim() || getNextAvailableCallsign(listing.category, fleet, buildQueue);
+    const targetUnit = slot.mode === 'replace' ? fleet.find((u) => u.id === slot.targetUnitId) || null : null;
+    const destStationId = targetUnit ? targetUnit.stationId : slot.stationId;
+    const destStation = stations.find((s) => s.id === destStationId);
+
     setMarketListings((prev) => prev.filter((m) => m.id !== listing.id));
 
-    const callsign = getNextAvailableCallsign(listing.category, fleet, buildQueue);
-
-    if (listing.deliveryMonths > 0) {
+    if (!isImmediate) {
+      setCapitalFund((c) => c - listing.price);
       setBuildQueue((q) => [
         ...q,
         {
           id: `demo-${Date.now()}`,
           callsign,
-          stationId: targetStationId,
+          stationId: destStationId,
+          replacesUnitId: targetUnit ? targetUnit.id : null,
+          replacesCallsign: targetUnit ? targetUnit.callsign : null,
+          replaceDisposition: targetUnit ? slot.oldDisposition || 'reserve' : null,
           modelId: listing.modelId,
           brand: listing.brand,
           model: listing.model,
@@ -1213,41 +1218,128 @@ export default function App() {
           maintFactor: listing.maintFactor
         }
       ]);
-      addLog(`Purchased ${listing.year} ${listing.brand} ${listing.model} Demo (${listing.deliveryMonths}m delivery).`);
-      notify(`Stock Demo purchased! Arriving in ${listing.deliveryMonths} months.`, 'success');
-    } else {
-      const unit = {
-        id: `u-used-${Date.now()}`,
-        callsign,
-        stationId: targetStationId,
-        role: 'Reserve',
-        status: 'Active',
-        repairMonths: 0,
-        breakdownTitle: null,
-        modelId: listing.modelId,
-        brand: listing.brand,
-        model: listing.model,
-        category: listing.category,
-        year: listing.year,
-        condition: listing.condition,
-        mileage: listing.mileage,
-        runs: typeof listing.runs === 'number' ? listing.runs : estimateUnitRunsFallback(listing, currentYear),
-        lastMonthRuns: 0,
-        pumpGpm: listing.pumpGpm,
-        tankGal: listing.tankGal,
-        aerialHeight: listing.aerialHeight,
-        cabStyle: listing.cabStyle,
-        bodyMaterial: listing.bodyMaterial,
-        durability: listing.durability,
-        maintFactor: listing.maintFactor,
-        refurbished: false,
-        customLivery: listing.sellerLivery,
-        isUsedPaint: true
-      };
-      setFleet((f) => [...f, unit]);
-      addLog(`Purchased used ${listing.year} ${listing.brand} ${listing.model} from ${listing.sellerName} for ${fmtMoney(listing.price)}.`);
-      notify(`${callsign} delivered to ${st?.name}!`, 'success');
+      addLog(
+        `Purchased ${listing.year} ${listing.brand} ${listing.model} Demo (${callsign}${
+          targetUnit ? `, replacing ${targetUnit.callsign}` : ''
+        } • ${listing.deliveryMonths}m delivery).`
+      );
+      notify(
+        targetUnit
+          ? `Stock Demo ordered (${callsign}) to replace ${targetUnit.callsign} in ${listing.deliveryMonths}m!`
+          : `Stock Demo purchased (${callsign})! Arriving in ${listing.deliveryMonths} months.`,
+        'success'
+      );
+      setPurchaseRequest(null);
+      return;
     }
+
+    // Immediate Used Municipal Delivery
+    const newUnit = {
+      id: `u-used-${Date.now()}`,
+      callsign,
+      stationId: destStationId,
+      role: destStation?.isReserveLot
+        ? 'Reserve'
+        : targetUnit
+        ? targetUnit.role
+        : 'Frontline',
+      status: 'Active',
+      repairMonths: 0,
+      breakdownTitle: null,
+      modelId: listing.modelId,
+      brand: listing.brand,
+      model: listing.model,
+      category: listing.category,
+      year: listing.year,
+      condition: listing.condition,
+      mileage: listing.mileage,
+      runs: typeof listing.runs === 'number' ? listing.runs : estimateUnitRunsFallback(listing, currentYear),
+      lastMonthRuns: 0,
+      pumpGpm: listing.pumpGpm,
+      tankGal: listing.tankGal,
+      aerialHeight: listing.aerialHeight,
+      cabStyle: listing.cabStyle,
+      bodyMaterial: listing.bodyMaterial,
+      durability: listing.durability,
+      maintFactor: listing.maintFactor,
+      refurbished: false,
+      customLivery: listing.sellerLivery,
+      isUsedPaint: true
+    };
+
+    if (targetUnit) {
+      if (slot.oldDisposition === 'auction') {
+        const salvage = getSalvageValue(targetUnit, currentYear);
+        setCapitalFund((c) => c - listing.price + salvage);
+        setFleet((prev) => [...prev.filter((u) => u.id !== targetUnit.id), newUnit]);
+        setRetiredFleet((prev) => [
+          {
+            id: targetUnit.id,
+            callsign: targetUnit.callsign,
+            year: targetUnit.year,
+            brand: targetUnit.brand,
+            model: targetUnit.model,
+            category: targetUnit.category,
+            disposition: 'Auctioned',
+            retiredDate: `${currentMonthName} ${currentYear}`,
+            retiredMonthIndex: monthIndex,
+            finalMileage: targetUnit.mileage || 0,
+            finalRuns: estimateUnitRunsFallback(targetUnit, currentYear),
+            finalCondition: Math.round(targetUnit.condition || 0),
+            refurbished: Boolean(targetUnit.refurbished),
+            proceeds: salvage,
+            buyerOrReason: `Replaced by ${newUnit.callsign} (Surplus Auction)`
+          },
+          ...prev
+        ]);
+        setActiveEffects((prev) => prev.filter((e) => !(e.type === 'recall-risk' && e.unitId === targetUnit.id)));
+        if (selectedUnitId === targetUnit.id) setSelectedUnitId(null);
+        addLog(
+          `Purchased used ${listing.year} ${listing.brand} ${listing.model} (${newUnit.callsign}) for ${fmtMoney(listing.price)} replacing ${targetUnit.callsign}; old rig auctioned for +${fmtMoney(salvage)}.`
+        );
+        notify(
+          `${newUnit.callsign} replaced ${targetUnit.callsign} at ${destStation?.name}! Old rig auctioned (+${fmtShortMoney(salvage)}).`,
+          'success'
+        );
+      } else {
+        const reserveLot = stations.find((s) => s.isReserveLot);
+        const sameCs =
+          String(newUnit.callsign || '').trim().toLowerCase() ===
+          String(targetUnit.callsign || '').trim().toLowerCase();
+        const renamedOld = sameCs
+          ? getNextAvailableCallsign(targetUnit.category, [...fleet, newUnit], buildQueue)
+          : targetUnit.callsign;
+        setCapitalFund((c) => c - listing.price);
+        setFleet((prev) => [
+          ...prev.map((u) =>
+            u.id === targetUnit.id
+              ? { ...u, stationId: reserveLot ? reserveLot.id : u.stationId, role: 'Reserve', callsign: renamedOld }
+              : u
+          ),
+          newUnit
+        ]);
+        addLog(
+          `Purchased used ${listing.year} ${listing.brand} ${listing.model} (${newUnit.callsign}) for ${fmtMoney(listing.price)} replacing ${targetUnit.callsign}; old rig moved to Reserve Lot${
+            renamedOld !== targetUnit.callsign ? ` as ${renamedOld}` : ''
+          }.`
+        );
+        notify(
+          `${newUnit.callsign} replaced ${targetUnit.callsign} at ${destStation?.name}! Old rig moved to Reserve Lot${
+            renamedOld !== targetUnit.callsign ? ` as ${renamedOld}` : ''
+          }.`,
+          'success'
+        );
+      }
+    } else {
+      setCapitalFund((c) => c - listing.price);
+      setFleet((f) => [...f, newUnit]);
+      addLog(
+        `Purchased used ${listing.year} ${listing.brand} ${listing.model} (${newUnit.callsign}) from ${listing.sellerName} for ${fmtMoney(listing.price)}.`
+      );
+      notify(`${newUnit.callsign} delivered to ${destStation?.name}!`, 'success');
+    }
+
+    setPurchaseRequest(null);
   };
 
   const handleResetUsedMarket = () => {
@@ -1287,9 +1379,8 @@ export default function App() {
     }
 
     if (proj.disruptedBays > 0) {
-      const unitsHere = fleet.filter((u) => u.stationId === st.id).length;
-      const queuedHere = buildQueue.filter((b) => b.stationId === st.id).length;
-      if (unitsHere + queuedHere > st.bays - proj.disruptedBays) {
+      const occ = getStationOccupancy({ st, fleet, buildQueue, includeQueue: true });
+      if (occ.usedBays > st.bays - proj.disruptedBays) {
         notify(`This upgrade closes 1 bay during construction! Move a truck to the Reserve Lot first.`, 'error');
         return;
       }
@@ -1670,10 +1761,11 @@ export default function App() {
     }
   };
 
-  const handlePlanReplacement = (category) => {
+  const handlePlanReplacement = (category, unitId = null) => {
     setBuilderCategory(category);
     setBuilderModelId(null);
     setBuilderQuantity(1);
+    setPreferredReplaceUnitId(unitId || null);
     setActiveTab('procurement');
   };
 
@@ -1754,10 +1846,6 @@ export default function App() {
             activeEffects={activeEffects}
             selectedModel={selectedModel}
             builderQuote={builderQuote}
-            builderCallsigns={builderCallsigns}
-            builderUnitStations={activeUnitStations}
-            onChangeUnitStation={handleChangeUnitStation}
-            builderStationValidation={builderStationValidation}
             builderBundleReason={builderBundleReason}
             builderLoyaltyInfo={builderLoyaltyInfo}
             builderCategory={builderCategory}
@@ -1772,16 +1860,16 @@ export default function App() {
             setBuilderTank={setBuilderTank}
             builderBody={builderBody}
             setBuilderBody={setBuilderBody}
-            builderStation={builderStation}
-            setBuilderStation={setBuilderStation}
-            builderCallsign={builderCallsign}
-            setBuilderCallsign={setBuilderCallsign}
             builderQuantity={builderQuantity}
             setBuilderQuantity={setBuilderQuantity}
             builderPayment={builderPayment}
             setBuilderPayment={setBuilderPayment}
-            onPlaceCustomOrder={handlePlaceCustomOrder}
-            onBuyMarketListing={handleBuyMarketListing}
+            preferredReplaceUnit={
+              preferredReplaceUnitId ? fleet.find((u) => u.id === preferredReplaceUnitId) || null : null
+            }
+            onClearPreferredReplace={() => setPreferredReplaceUnitId(null)}
+            onOpenCustomPurchase={handleOpenCustomPurchaseModal}
+            onOpenMarketPurchase={handleOpenMarketPurchaseModal}
             onResetUsedMarket={handleResetUsedMarket}
           />
         )}
@@ -1850,6 +1938,9 @@ export default function App() {
         currentYear={currentYear}
         stations={stations}
         isDecisionTarget={Boolean(selectedUnit && activeDecision?.targetUnitId === selectedUnit.id)}
+        incomingReplacement={
+          selectedUnit ? buildQueue.find((b) => b.replacesUnitId === selectedUnit.id) || null : null
+        }
         showUnitLiveryEditor={showUnitLiveryEditor}
         setShowUnitLiveryEditor={setShowUnitLiveryEditor}
         onClose={() => setSelectedUnitId(null)}
@@ -1888,6 +1979,19 @@ export default function App() {
         operatingFund={operatingFund}
         onResolve={handleResolveDecision}
         onMinimize={() => setShowDecisionModal(false)}
+      />
+
+      <PurchaseAssignmentModal
+        request={purchaseRequest}
+        fleet={fleet}
+        buildQueue={buildQueue}
+        stations={stations}
+        capitalFund={capitalFund}
+        currentYear={currentYear}
+        livery={livery}
+        emsLivery={emsLivery}
+        onClose={() => setPurchaseRequest(null)}
+        onConfirm={handleConfirmPurchase}
       />
 
       <SaveModal
