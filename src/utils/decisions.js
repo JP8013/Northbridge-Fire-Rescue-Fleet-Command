@@ -1,0 +1,629 @@
+import { APPARATUS_MODELS } from '../data/apparatus.js';
+import { REGIONAL_DEPARTMENTS } from '../data/liveries.js';
+import { fmtMoney, fmtShortMoney, isAerial, isEngine } from './format.js';
+import { getRefurbCost, getSalvageValue } from './fleet.js';
+import { isFireApparatus } from './standardization.js';
+
+export function rollInitialDecisionCooldown() {
+  return 2 + Math.floor(Math.random() * 2); // 2 to 3 months
+}
+
+export function rollNextDecisionCooldown() {
+  return 3 + Math.floor(Math.random() * 3); // 3 to 5 months
+}
+
+function pickRandom(arr) {
+  return arr[Math.floor(Math.random() * arr.length)];
+}
+
+function pickTwoDistinctTowns() {
+  const first = pickRandom(REGIONAL_DEPARTMENTS);
+  const rest = REGIONAL_DEPARTMENTS.filter((t) => t.dept !== first.dept);
+  const second = pickRandom(rest);
+  return [first, second];
+}
+
+function getApparatusTypeNoun(category) {
+  if (category === 'ambulance') return 'ambulance';
+  if (isAerial(category)) return 'aerial ladder';
+  if (category === 'heavy-rescue') return 'heavy rescue';
+  return 'engine';
+}
+
+export function buildCancelledDemoListing(town, model, currentYear) {
+  const discountedPrice = Math.round((model.baseCost * 0.94 * 0.9) / 5000) * 5000;
+  return {
+    id: `mkt-deal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    listingType: 'Dealer Special -10%',
+    isDealerSpecial: true,
+    sellerName: `${town.dept} Cancelled Build (${model.brand})`,
+    modelId: model.id,
+    brand: model.brand,
+    model: model.model,
+    category: model.category,
+    categoryLabel: model.categoryLabel,
+    year: currentYear,
+    condition: 99,
+    mileage: 650,
+    runs: 0,
+    price: discountedPrice,
+    deliveryMonths: 2,
+    pumpGpm: model.defaultPump,
+    tankGal: model.defaultTank,
+    aerialHeight: model.aerialHeight,
+    cabStyle: model.category === 'ambulance' ? model.chassis : '10" Raised Roof',
+    bodyMaterial: model.brand === 'Seagrave' ? '304L Stainless Steel' : 'Extruded Aluminum',
+    durability: model.durability,
+    maintFactor: model.maintFactor,
+    sellerLivery: town
+  };
+}
+
+export function rollChiefDecision({
+  fleet,
+  currentYear,
+  monthOfYear,
+  monthLabel,
+  lastDecisionId,
+  activeEffects = [],
+  avgFrontlineCond = 60,
+  pmLevel = 'standard'
+}) {
+  const activeReserves = fleet.filter((u) => u.status === 'Active' && u.role === 'Reserve');
+  const activeFireRigs = fleet.filter((u) => u.status === 'Active' && isFireApparatus(u.category));
+  const activeFrontline = fleet.filter((u) => u.status === 'Active' && u.role === 'Frontline');
+  const totalEngines = fleet.filter((u) => isEngine(u.category)).length;
+  const totalAerials = fleet.filter((u) => isAerial(u.category)).length;
+
+  const buyoutEligible = fleet.filter((u) => {
+    if (u.status !== 'Active') return false;
+    const isOldOrWorn = currentYear - u.year >= 10 || u.condition < 60;
+    if (!isOldOrWorn) return false;
+    if (isAerial(u.category) && totalAerials <= 1) return false;
+    if (isEngine(u.category) && totalEngines <= 1) return false;
+    return true;
+  });
+
+  const activeRecallUnitIds = new Set(
+    activeEffects.filter((e) => e.type === 'recall-risk' && e.unitId).map((e) => e.unitId)
+  );
+  const recallEligible = activeFireRigs.filter((u) => !activeRecallUnitIds.has(u.id));
+
+  const refurbEligible = fleet
+    .filter((u) => u.status === 'Active' && u.condition < 70 && !u.refurbished)
+    .sort((a, b) => a.condition - b.condition);
+
+  const unionEligible = activeFrontline
+    .filter((u) => u.condition < 65)
+    .sort((a, b) => a.condition - b.condition);
+
+  const overtimeEligible = fleet
+    .filter((u) => u.status === 'In Shop' && (u.repairMonths || 0) >= 2)
+    .sort((a, b) => b.repairMonths - a.repairMonths);
+
+  const hasCoopActive = activeEffects.some((e) => e.type === 'coop-iso');
+  const hasSupplyEffect = activeEffects.some((e) => e.type === 'supply-crunch' || e.type === 'supply-retainer');
+  const isWinter = monthOfYear === 10 || monthOfYear === 11 || monthOfYear <= 2; // Nov - Mar
+
+  const builders = [];
+
+  // 1. Mutual Aid Reserve Loan
+  if (activeReserves.length >= 1) {
+    builders.push(() => {
+      const town = pickRandom(REGIONAL_DEPARTMENTS);
+      const preferred =
+        activeReserves.find((u) => isEngine(u.category)) || activeReserves[0];
+      const noun = getApparatusTypeNoun(preferred.category);
+      const issueDesc =
+        noun === 'ambulance'
+          ? 'frontline ambulance blew its turbo'
+          : noun === 'aerial ladder'
+          ? 'frontline ladder truck failed hydraulic testing'
+          : 'frontline engine threw a rod';
+      return {
+        id: 'mutual-aid-loan',
+        category: 'Mutual Aid & Neighboring Towns',
+        title: 'Mutual Aid Reserve Loan',
+        monthLabel,
+        townName: town.dept,
+        targetUnitId: preferred.id,
+        eligibleReserveIds: activeReserves.map((u) => u.id),
+        summary: `${town.dept}'s ${issueDesc} and they are short on backup coverage. Their Chief asks to lease one of Northbridge's Active Reserve units for 3 months under a paid inter-municipal mutual aid agreement.`,
+        options: [
+          {
+            id: 'loan',
+            label: 'Approve 3-Month Reserve Loan',
+            detail: 'Marks selected reserve On Loan for 3 months (bay stays reserved)',
+            effectsText: '+$45k Operating • +4% Approval',
+            costFund: null,
+            costAmount: 0
+          },
+          {
+            id: 'decline',
+            label: 'Decline & Keep Reserve Home',
+            detail: 'Protect Northbridge backup readiness (no penalty)',
+            effectsText: 'No financial or approval impact',
+            costFund: null,
+            costAmount: 0
+          }
+        ]
+      };
+    });
+  }
+
+  // 2. Direct Cash Buyout Offer
+  if (buyoutEligible.length >= 1) {
+    builders.push(() => {
+      const town = pickRandom(REGIONAL_DEPARTMENTS);
+      const sorted = [...buyoutEligible].sort((a, b) => a.year - b.year || a.condition - b.condition);
+      const target = sorted[0];
+      const auctionVal = getSalvageValue(target, currentYear);
+      const offerAmount = Math.round((auctionVal * 1.35) / 500) * 500;
+      return {
+        id: 'direct-cash-buyout',
+        category: 'Mutual Aid & Neighboring Towns',
+        title: 'Direct Cash Buyout Offer',
+        monthLabel,
+        townName: town.dept,
+        targetUnitId: target.id,
+        targetCallsign: target.callsign,
+        offerAmount,
+        summary: `${town.dept} needs an immediate apparatus to bridge a factory build delay and offers 135% of municipal auction value in cash today for ${target.callsign} (${target.year} ${target.brand} ${target.model}, ${Math.round(target.condition)}% condition).`,
+        options: [
+          {
+            id: 'sell',
+            label: `Sell ${target.callsign} Immediately`,
+            detail: `Removes ${target.callsign} from Northbridge fleet`,
+            effectsText: `+${fmtMoney(offerAmount)} Capital (135% Auction Value)`,
+            costFund: null,
+            costAmount: 0
+          },
+          {
+            id: 'decline',
+            label: 'Decline & Keep in Service',
+            detail: `Keep ${target.callsign} on Northbridge's roster`,
+            effectsText: 'No financial or approval impact',
+            costFund: null,
+            costAmount: 0
+          }
+        ]
+      };
+    });
+  }
+
+  // 3. Regional Bulk Equipment Co-Op
+  if (!hasCoopActive) {
+    builders.push(() => {
+      const [townA, townB] = pickTwoDistinctTowns();
+      return {
+        id: 'bulk-equipment-coop',
+        category: 'Mutual Aid & Neighboring Towns',
+        title: 'Regional Bulk Equipment Co-Op',
+        monthLabel,
+        townName: `${townA.dept} & ${townB.dept}`,
+        summary: `${townA.dept} and ${townB.dept} invite Northbridge to join a regional bulk procurement co-op for FLIR thermal imaging cameras, 5" LDH hose, and NFPA SCBA packs at deep volume discounts.`,
+        options: [
+          {
+            id: 'join',
+            label: 'Join Regional Co-Op',
+            detail: 'Equips frontline companies with upgraded hose, TICs & SCBA',
+            effectsText: '-$28k Operating • +4% Approval • +3 ISO Bonus (12m)',
+            costFund: 'operating',
+            costAmount: 28000
+          },
+          {
+            id: 'pass',
+            label: 'Pass to Preserve Cash',
+            detail: 'Keep Operating Fund intact',
+            effectsText: 'No financial or approval impact',
+            costFund: null,
+            costAmount: 0
+          }
+        ]
+      };
+    });
+  }
+
+  // 4. Joint I-91 / Regional Training Drill
+  if (activeFrontline.length >= 2) {
+    builders.push(() => {
+      const town = pickRandom(REGIONAL_DEPARTMENTS);
+      const picked = activeFrontline.slice(0, 2);
+      return {
+        id: 'joint-training-drill',
+        category: 'Mutual Aid & Neighboring Towns',
+        title: 'Joint I-91 / Regional Training Drill',
+        monthLabel,
+        townName: town.dept,
+        drillUnitIds: picked.map((u) => u.id),
+        drillCallsigns: picked.map((u) => u.callsign),
+        summary: `${town.dept} invites Northbridge to co-host a weekend multi-company I-91 extrication and water-supply drill. Town leaders love seeing regional interoperability in action.`,
+        options: [
+          {
+            id: 'cohost',
+            label: 'Co-Host Regional Drill',
+            detail: `Overtime & consumables + -1% wear on ${picked.map((u) => u.callsign).join(' & ')}`,
+            effectsText: '-$12k Operating • -1% Cond (2 rigs) • +5% Approval',
+            costFund: 'operating',
+            costAmount: 12000
+          },
+          {
+            id: 'decline',
+            label: 'Decline Politely',
+            detail: 'Keep crews on standard station duties (no penalty)',
+            effectsText: 'No financial or approval impact',
+            costFund: null,
+            costAmount: 0
+          }
+        ]
+      };
+    });
+  }
+
+  // 5. OEM Supply Chain Crunch / Tariffs
+  if (!hasSupplyEffect) {
+    builders.push(() => ({
+      id: 'oem-supply-crunch',
+      category: 'OEM, Supply Chain & Fleet Market',
+      title: 'OEM Supply Chain Crunch & Tariffs',
+      monthLabel,
+      summary:
+        'Heavy steel tariffs and custom cab axle shortages are hitting fire apparatus factories nationwide. Manufacturers announce a 6-month +8% surcharge and +4 months added lead time on new custom builds (Used & Demo rigs unaffected).',
+      options: [
+        {
+          id: 'retainer',
+          label: 'Pay $35k Dealer Price-Lock Retainer',
+          detail: 'Locks in Northbridge current OEM pricing & build times for 6 months',
+          effectsText: '-$35k Capital • Protected from +8% / +4m Crunch (6m)',
+          costFund: 'capital',
+          costAmount: 35000
+        },
+        {
+          id: 'ride-out',
+          label: 'Ride Out the 6-Month Crunch',
+          detail: 'Keep Capital cash; new custom OEM orders cost +8% and take +4m longer for 6 months',
+          effectsText: 'No upfront cost • +8% Price & +4m Lead Time (6m)',
+          costFund: null,
+          costAmount: 0
+        }
+      ]
+    }));
+  }
+
+  // 6. Cancelled Neighbor Order
+  builders.push(() => {
+    const town = pickRandom(REGIONAL_DEPARTMENTS);
+    const fireModels = APPARATUS_MODELS.filter((m) => isFireApparatus(m.category));
+    const model = pickRandom(fireModels);
+    const demoPrice = Math.round((model.baseCost * 0.94 * 0.9) / 5000) * 5000;
+    return {
+      id: 'cancelled-neighbor-order',
+      category: 'OEM, Supply Chain & Fleet Market',
+      title: 'Cancelled Neighbor Factory Order',
+      monthLabel,
+      townName: town.dept,
+      demoTown: town,
+      demoModelId: model.id,
+      demoPrice,
+      summary: `${town.dept} backed out of a nearly finished ${model.brand} ${model.model} build after a town budget vote failed. The regional dealer offers to drop it into Northbridge's Used & Stock Demo Market at 10% off standard demo pricing (${fmtMoney(demoPrice)}, 2m delivery).`,
+      options: [
+        {
+          id: 'accept',
+          label: 'Accept Dealer Allocation',
+          detail: `Adds discounted ${model.brand} ${model.model} (in ${town.dept} paint) to Used & Demo Market`,
+          effectsText: `Free to list • ${fmtShortMoney(demoPrice)} Dealer Special (-10%)`,
+          costFund: null,
+          costAmount: 0
+        },
+        {
+          id: 'pass',
+          label: 'Pass on Allocation',
+          detail: 'Let the dealer offer the rig to another municipality',
+          effectsText: 'No financial or approval impact',
+          costFund: null,
+          costAmount: 0
+        }
+      ]
+    };
+  });
+
+  // 7. OEM Safety Recall Bulletin
+  if (recallEligible.length >= 1) {
+    builders.push(() => {
+      const target = pickRandom(recallEligible);
+      return {
+        id: 'oem-safety-recall',
+        category: 'OEM, Supply Chain & Fleet Market',
+        title: 'OEM Safety Recall Bulletin',
+        monthLabel,
+        targetUnitId: target.id,
+        targetCallsign: target.callsign,
+        summary: `${target.brand} issued a voluntary pump-shift & steering linkage safety recall affecting ${target.callsign} (${target.year} ${target.brand} ${target.model}). Factory technicians will perform the retrofit free of charge, or you can defer it.`,
+        options: [
+          {
+            id: 'pull',
+            label: `Pull ${target.callsign} for 1-Month Free Retrofit`,
+            detail: `Places ${target.callsign} In Shop for 1 month at $0 cost`,
+            effectsText: '$0 Cost • 1m In Shop • +2% Approval',
+            costFund: null,
+            costAmount: 0
+          },
+          {
+            id: 'defer',
+            label: 'Defer Recall & Keep Rig in Service',
+            detail: `Keeps ${target.callsign} active now, but increases breakdown risk for 6 months`,
+            effectsText: `Elevated Breakdown Risk on ${target.callsign} (6m)`,
+            costFund: null,
+            costAmount: 0
+          }
+        ]
+      };
+    });
+  }
+
+  // 8. Local Upfitter Chassis Refurb Slot
+  if (refurbEligible.length >= 1) {
+    builders.push(() => {
+      const target = refurbEligible[0];
+      const fullCost = getRefurbCost(target);
+      const discountedCost = Math.round((fullCost * 0.75) / 1000) * 1000;
+      const savings = fullCost - discountedCost;
+      return {
+        id: 'upfitter-refurb-slot',
+        category: 'OEM, Supply Chain & Fleet Market',
+        title: 'Local Upfitter Chassis Refurb Slot',
+        monthLabel,
+        targetUnitId: target.id,
+        targetCallsign: target.callsign,
+        discountedCost,
+        summary: `A regional fire apparatus upfitter had a sudden bay cancellation and offers Northbridge 25% off an immediate full OEM Refurbishment for ${target.callsign} (${target.year} ${target.brand}, ${Math.round(target.condition)}% condition — saving ${fmtShortMoney(savings)}).`,
+        options: [
+          {
+            id: 'refurb',
+            label: `Take 25%-Off Refurb Slot (${fmtShortMoney(discountedCost)} Cap)`,
+            detail: `Sends ${target.callsign} to refurb shop for 5 months (restores to 94% & +7 yrs on completion)`,
+            effectsText: `-${fmtMoney(discountedCost)} Capital • 5m Refurb Shop`,
+            costFund: 'capital',
+            costAmount: discountedCost
+          },
+          {
+            id: 'pass',
+            label: 'Pass & Keep Rig in Service',
+            detail: `Keep ${target.callsign} active and preserve Capital Fund`,
+            effectsText: 'No financial or approval impact',
+            costFund: null,
+            costAmount: 0
+          }
+        ]
+      };
+    });
+  }
+
+  // 9. Mid-Year Town Council Budget Squeeze
+  builders.push(() => ({
+    id: 'budget-squeeze',
+    category: 'Town Hall & Municipal Politics',
+    title: 'Mid-Year Town Council Budget Squeeze',
+    monthLabel,
+    summary:
+      'Northbridge Town Hall is facing an unexpected municipal snow-and-utilities shortfall and asks Fire-Rescue to return $35,000 from its Operating Fund to help balance the town ledger.',
+    options: [
+      {
+        id: 'cooperate',
+        label: 'Cooperate & Return $35k Operating',
+        detail: 'Earn strong goodwill with the Town Manager and Council',
+        effectsText: '-$35k Operating • +6% Council Approval',
+        costFund: 'operating',
+        costAmount: 35000
+      },
+      {
+        id: 'pushback',
+        label: 'Push Back & Defend Fire Budget',
+        detail: 'Keep every dollar for fleet maintenance, upsetting Council leadership',
+        effectsText: 'Keep $35k • -5% Council Approval',
+        costFund: null,
+        costAmount: 0
+      }
+    ]
+  }));
+
+  // 10. Firefighters' Union Apparatus Grievance
+  if (unionEligible.length >= 1) {
+    builders.push(() => {
+      const target = unionEligible[0];
+      return {
+        id: 'union-grievance',
+        category: 'Town Hall & Municipal Politics',
+        title: "Firefighters' Union Apparatus Grievance",
+        monthLabel,
+        targetUnitId: target.id,
+        targetCallsign: target.callsign,
+        summary: `IAFF Local crews file a formal ergonomics & safety grievance over worn SCBA seats, failing cab A/C, and suspension rattles on ${target.callsign} (${target.year} ${target.brand}, ${Math.round(target.condition)}% condition).`,
+        options: [
+          {
+            id: 'fund',
+            label: `Fund Cab Upgrades on ${target.callsign}`,
+            detail: `Immediate cab & ergonomics upgrade (+8% condition on ${target.callsign})`,
+            effectsText: `-$18k Operating • +8% Cond (${target.callsign}) • +4% Approval`,
+            costFund: 'operating',
+            costAmount: 18000
+          },
+          {
+            id: 'defer',
+            label: 'Hold the Line & Defer Upgrades',
+            detail: 'Save Operating cash, creating friction with crews and Town Hall',
+            effectsText: 'No cost • -4% Council Approval',
+            costFund: null,
+            costAmount: 0
+          }
+        ]
+      };
+    });
+  }
+
+  // 11. Community Open House & Touch-a-Truck
+  builders.push(() => ({
+    id: 'community-open-house',
+    category: 'Town Hall & Municipal Politics',
+    title: 'Community Open House & Touch-a-Truck',
+    monthLabel,
+    summary:
+      'The Town Selectboard asks Northbridge Fire-Rescue to host a weekend Fire Prevention Open House & Touch-a-Truck family safety day at Downtown HQ.',
+    options: [
+      {
+        id: 'host',
+        label: 'Host Community Open House',
+        detail: 'Covers event overtime, safety handouts, and refreshments',
+        effectsText: '-$8k Operating • +4% Council Approval',
+        costFund: 'operating',
+        costAmount: 8000
+      },
+      {
+        id: 'decline',
+        label: 'Politely Decline (Operational Tempo)',
+        detail: 'Avoid event overtime, mildly disappointing the Selectboard',
+        effectsText: 'No cost • -2% Council Approval',
+        costFund: null,
+        costAmount: 0
+      }
+    ]
+  }));
+
+  // 12. State Fire Marshal Surprise Audit
+  builders.push(() => ({
+    id: 'fire-marshal-audit',
+    category: 'Town Hall & Municipal Politics',
+    title: 'State Fire Marshal Surprise Audit',
+    monthLabel,
+    avgFrontlineCond,
+    summary: `The State Fire Marshal's Office announces a surprise compliance review of Northbridge's annual NFPA 1911 pump & aerial UL testing records. Current average frontline condition is ${avgFrontlineCond}%.`,
+    options: [
+      {
+        id: 'expedite',
+        label: 'Pay $15k for Expedited Third-Party Testing',
+        detail: 'Independent UL inspectors certify all frontline pumps & aerials before review',
+        effectsText: '-$15k Operating • Guaranteed Clean Pass (+4% Approval)',
+        costFund: 'operating',
+        costAmount: 15000
+      },
+      {
+        id: 'stand',
+        label: 'Let Current Fleet Stand on Its Own',
+        detail: `Passes cleanly (+5% Approval) if avg frontline condition ≥ 65%; otherwise cited (-6% Approval & -$10k Op). Current: ${avgFrontlineCond}%`,
+        effectsText: avgFrontlineCond >= 65 ? 'Likely Pass: +5% Approval' : 'Citation Risk: -6% Approval & -$10k Op',
+        costFund: null,
+        costAmount: 0
+      }
+    ]
+  }));
+
+  // 13. Nor'easter / Blizzard Readiness Alert (Winter Only: Nov - Mar)
+  if (isWinter && activeFrontline.length >= 1) {
+    builders.push(() => ({
+      id: 'noreaster-alert',
+      category: 'Weather, Operations & Fleet Shop',
+      title: "Nor'easter / Blizzard Readiness Alert",
+      monthLabel,
+      summary:
+        'A major New England Nor’easter is forecast to dump 20+ inches of heavy wet snow and coastal ice across Northbridge within 24 hours. Your Fleet Captain requests emergency winterization.',
+      options: [
+        {
+          id: 'winterize',
+          label: 'Authorize Storm Winterization & Chains',
+          detail: 'Shop overtime, auto-chains, anti-gel diesel & battery prep protects the fleet',
+          effectsText: '-$20k Operating • Fleet Protected • +2% Approval',
+          costFund: 'operating',
+          costAmount: 20000
+        },
+        {
+          id: 'gamble',
+          label: 'Save Cash & Roll the Dice',
+          detail: '65% chance 1–2 active frontline rigs suffer immediate storm breakdowns (1–2m in shop + repairs)',
+          effectsText: 'No upfront cost • 65% Risk of 1–2 Breakdowns',
+          costFund: null,
+          costAmount: 0
+        }
+      ]
+    }));
+  }
+
+  // 14. Fleet Shop Overtime Push
+  if (overtimeEligible.length >= 1) {
+    builders.push(() => {
+      const target = overtimeEligible[0];
+      return {
+        id: 'shop-overtime-push',
+        category: 'Weather, Operations & Fleet Shop',
+        title: 'Fleet Shop Overtime Push',
+        monthLabel,
+        targetUnitId: target.id,
+        targetCallsign: target.callsign,
+        summary: `Your lead EVT mechanic offers a weekend overtime blitz to expedite parts installation on ${target.callsign}, which is currently In Shop with ${target.repairMonths} months remaining.`,
+        options: [
+          {
+            id: 'overtime',
+            label: `Authorize Weekend Overtime on ${target.callsign}`,
+            detail: `Immediately shaves 1 month off ${target.callsign}'s remaining shop time`,
+            effectsText: `-$10k Operating • ${target.callsign}: ${target.repairMonths}m → ${target.repairMonths - 1}m`,
+            costFund: 'operating',
+            costAmount: 10000
+          },
+          {
+            id: 'standard',
+            label: 'Stick to Standard Shop Hours',
+            detail: 'Preserve Operating cash and keep the normal repair timeline',
+            effectsText: 'No financial or approval impact',
+            costFund: null,
+            costAmount: 0
+          }
+        ]
+      };
+    });
+  }
+
+  // 15. Municipal Insurer Risk-Control Rebate
+  builders.push(() => {
+    const qualifiesFull = pmLevel === 'premium' || avgFrontlineCond >= 72;
+    return {
+      id: 'insurer-safety-rebate',
+      category: 'Weather, Operations & Fleet Shop',
+      title: 'Municipal Insurer Risk-Control Rebate',
+      monthLabel,
+      qualifiesFull,
+      summary: `Northbridge's municipal liability insurer is offering an annual fleet risk-control rebate. Full Safety Rebate requires Premium PM or ≥ 72% avg frontline condition (Current: ${pmLevel.toUpperCase()} PM, ${avgFrontlineCond}% avg cond).`,
+      options: [
+        {
+          id: 'full-rebate',
+          label: 'Claim Full Fleet Safety Rebate',
+          detail: qualifiesFull
+            ? 'Northbridge meets insurer excellence benchmarks!'
+            : 'Requires Premium PM or ≥ 72% avg frontline condition',
+          effectsText: '+$40k Operating • +3% Approval',
+          requiresFullQualification: true,
+          qualified: qualifiesFull,
+          costFund: null,
+          costAmount: 0
+        },
+        {
+          id: 'standard-review',
+          label: 'Complete Standard Quick Safety Review',
+          detail: 'Always available paperwork & driver-training audit rebate',
+          effectsText: '+$12k Operating',
+          costFund: null,
+          costAmount: 0
+        }
+      ]
+    };
+  });
+
+  // Build candidate pool, avoiding immediate repeat of lastDecisionId
+  const constructed = builders.map((fn) => fn());
+  const nonRepeat = constructed.filter((d) => d.id !== lastDecisionId);
+  const pool = nonRepeat.length > 0 ? nonRepeat : constructed;
+  if (pool.length === 0) return null;
+
+  return {
+    ...pickRandom(pool),
+    uid: `dec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+  };
+}
