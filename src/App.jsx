@@ -129,14 +129,7 @@ export default function App() {
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 4000);
-    const handlePlanReplacement = (category) => {
-    setBuilderCategory(category);
-    setBuilderModelId(null);
-    setBuilderQuantity(1);
-    setActiveTab('procurement');
-  };
-
-  return () => clearTimeout(t);
+    return () => clearTimeout(t);
   }, [toast]);
 
   useEffect(() => {
@@ -1174,10 +1167,6 @@ export default function App() {
 
   const handleBuyMarketListing = (listing, targetStationId) => {
     const st = stations.find((s) => s.id === targetStationId);
-    if (u.status === 'On Loan') {
-      notify(`${u.callsign} is currently On Loan to ${u.loanedTo || 'another department'} and cannot be moved.`, 'error');
-      return;
-    }
     const capCheck = checkStationCapacity({
       st,
       category: listing.category,
