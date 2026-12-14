@@ -1,18 +1,113 @@
 import React from 'react';
+import CareerTrophyRoom from './CareerTrophyRoom.jsx';
 import { Icons } from './Icons.jsx';
+import { TROPHY_CATALOG } from '../utils/career.js';
 
 export default function ChiefsDeskTab({
+  deskViewMode = 'desk',
+  setDeskViewMode,
   activeDecision,
   activeEffects,
   fleet,
+  retiredFleet = [],
+  stations = [],
+  directives = [],
   decisionHistory,
-  onOpenDecisionModal
+  analytics,
+  standardization,
+  monthIndex = 0,
+  currentYear = 2026,
+  operatingFund = 0,
+  councilApproval = 70,
+  careerStats,
+  unlockedTrophies = {},
+  unreadTrophyCount = 0,
+  hallOfFameLegends = [],
+  livery,
+  emsLivery,
+  onOpenDecisionModal,
+  onToggleHallOfFame,
+  onUpdateLegendCaption
 }) {
   const loanedUnits = fleet.filter((u) => u.status === 'On Loan');
   const totalCommitments = loanedUnits.length + activeEffects.length;
+  const earnedTrophyCount = Object.keys(unlockedTrophies || {}).length;
 
   return (
     <div className="space-y-5">
+      {/* 2-BUTTON SEGMENTED VIEW TOGGLE (Active Desk & Ledger | Career & Trophy Room) */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div
+          role="tablist"
+          aria-label="Chief's Desk View Mode"
+          className="inline-flex bg-slate-900 border border-slate-800 rounded-xl p-1 gap-1 shadow"
+        >
+          <button
+            role="tab"
+            aria-selected={deskViewMode === 'desk'}
+            onClick={() => setDeskViewMode && setDeskViewMode('desk')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 cursor-pointer transition ${
+              deskViewMode === 'desk'
+                ? 'bg-red-600 text-white shadow'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Icons.Clipboard className="w-3.5 h-3.5" />
+            <span>Active Desk & Ledger</span>
+            {activeDecision && (
+              <span className="ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-extrabold leading-none bg-amber-400 text-slate-950">
+                !
+              </span>
+            )}
+          </button>
+          <button
+            role="tab"
+            aria-selected={deskViewMode === 'career'}
+            onClick={() => setDeskViewMode && setDeskViewMode('career')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 cursor-pointer transition ${
+              deskViewMode === 'career'
+                ? 'bg-amber-600 text-white shadow'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Icons.Sparkles className="w-3.5 h-3.5" />
+            <span>Career & Trophy Room</span>
+            <span
+              className={`ml-0.5 text-[10px] px-1.5 py-0.5 rounded-full font-mono ${
+                unreadTrophyCount > 0
+                  ? 'bg-amber-300 text-slate-950 font-extrabold'
+                  : 'bg-slate-950/70 text-slate-200'
+              }`}
+            >
+              {unreadTrophyCount > 0 ? `+${unreadTrophyCount}` : `${earnedTrophyCount}/${TROPHY_CATALOG.length}`}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {deskViewMode === 'career' ? (
+        <CareerTrophyRoom
+          fleet={fleet}
+          retiredFleet={retiredFleet}
+          stations={stations}
+          directives={directives}
+          decisionHistory={decisionHistory}
+          analytics={analytics}
+          standardization={standardization}
+          monthIndex={monthIndex}
+          currentYear={currentYear}
+          operatingFund={operatingFund}
+          councilApproval={councilApproval}
+          careerStats={careerStats}
+          unlockedTrophies={unlockedTrophies}
+          hallOfFameLegends={hallOfFameLegends}
+          livery={livery}
+          emsLivery={emsLivery}
+          onToggleHallOfFame={onToggleHallOfFame}
+          onUpdateLegendCaption={onUpdateLegendCaption}
+        />
+      ) : (
+        <>
       {/* 1. PENDING DECISION CARD */}
       <section
         className={`rounded-2xl border p-4 sm:p-5 space-y-3 ${
@@ -189,6 +284,8 @@ export default function ChiefsDeskTab({
           </div>
         )}
       </section>
+        </>
+      )}
     </div>
   );
 }

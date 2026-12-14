@@ -5,17 +5,10 @@ import {
   fmtMoney,
   fmtShortMoney,
   getConditionColor,
-  isAerial,
-  isHeavyRescue
+  getNfpaLimits
 } from '../utils/format.js';
+import { getApparatusTypeGroup, getEffectiveOrderStationId } from '../utils/fleet.js';
 import { estimateUnitRunsFallback } from '../utils/incidents.js';
-
-function getApparatusTypeGroup(category) {
-  if (category === 'ambulance') return 'ambulance';
-  if (isAerial(category)) return 'aerial';
-  if (isHeavyRescue(category)) return 'heavy-rescue';
-  return 'engine';
-}
 
 function formatFutureMonth(monthIndex, addMonths) {
   const targetIdx = monthIndex + Math.max(0, addMonths || 0);
@@ -61,6 +54,10 @@ const TYPE_FILTER_OPTIONS = [
   { id: 'engine', label: 'Engines / Pumpers' },
   { id: 'aerial', label: 'Aerials / Towers' },
   { id: 'heavy-rescue', label: 'Heavy Rescues' },
+  { id: 'tanker', label: 'Tankers / Tenders' },
+  { id: 'hazmat', label: 'HazMat / Command' },
+  { id: 'brush', label: 'Brush / Wildland' },
+  { id: 'command-suv', label: 'Battalion SUVs' },
   { id: 'ambulance', label: 'Ambulances' }
 ];
 
@@ -70,6 +67,8 @@ export default function FleetTimelineView({
   stations,
   leases,
   retiredFleet = [],
+  hallOfFameLegends = [],
+  onToggleHallOfFame,
   monthIndex,
   currentYear,
   onSelectUnit,
@@ -99,8 +98,12 @@ export default function FleetTimelineView({
     const frontlineCount = fleet.filter((u) => u.role === 'Frontline').length;
     const reserveCount = fleet.filter((u) => u.role === 'Reserve').length;
     const inShopCount = fleet.filter((u) => u.status === 'In Shop').length;
+    const pendingQueueCount = fleet.filter((u) => u.status === 'Pending Repair').length;
     const onLoanCount = fleet.filter((u) => u.status === 'On Loan').length;
-    const outOfServiceCount = inShopCount + onLoanCount;
+    const coldDonorCount = fleet.filter(
+      (u) => u.status === 'Cold Storage' || u.status === 'Recommissioning' || u.status === 'Parts Donor'
+    ).length;
+    const outOfServiceCount = inShopCount + pendingQueueCount + onLoanCount;
 
     const minBuildMonths =
       buildQueue.length > 0 ? Math.min(...buildQueue.map((b) => b.monthsRemaining || 1)) : null;
@@ -110,8 +113,8 @@ export default function FleetTimelineView({
     const replacementWatchCount = fleet.filter((u) => {
       if (u.role !== 'Frontline') return false;
       const age = Math.max(0, currentYear - u.year);
-      const limit = u.category === 'ambulance' ? 7 : 15;
-      return age >= limit;
+      const { frontline } = getNfpaLimits(u.category);
+      return age >= frontline;
     }).length;
 
     return {
@@ -119,7 +122,9 @@ export default function FleetTimelineView({
       frontlineCount,
       reserveCount,
       inShopCount,
+      pendingQueueCount,
       onLoanCount,
+      coldDonorCount,
       outOfServiceCount,
       onOrderCount: buildQueue.length,
       soonestDelivery,
@@ -146,9 +151,7 @@ export default function FleetTimelineView({
   const timelineRows = useMemo(() => {
     const ownedRows = fleet.map((u) => {
       const age = Math.max(0, currentYear - u.year);
-      const isAmb = u.category === 'ambulance';
-      const frontlineLimit = isAmb ? 7 : 15;
-      const retireLimit = isAmb ? 10 : 20;
+      const { frontline: frontlineLimit, retire: retireLimit } = getNfpaLimits(u.category);
       const group = getApparatusTypeGroup(u.category);
       const runs = estimateUnitRunsFallback(u, currentYear);
       const lease = findLeaseForItem({ ...u, isOrder: false }, leases);
@@ -163,6 +166,12 @@ export default function FleetTimelineView({
       const etaMonths =
         u.status === 'In Shop'
           ? u.repairMonths || 1
+          : u.status === 'Pending Repair'
+          ? (u.repairMonths || 1) + 0.5
+          : u.status === 'Recommissioning'
+          ? u.recommissionMonths || 1
+          : u.status === 'Parts Donor'
+          ? u.donorMonths || 1
           : u.status === 'On Loan'
           ? u.loanMonths || 1
           : 9999;
@@ -182,7 +191,7 @@ export default function FleetTimelineView({
         typeGroup: group,
         stationId: u.stationId,
         stationShort: stationById[u.stationId]?.isReserveLot
-          ? 'Reserve Lot'
+          ? 'The Yard'
           : (stationById[u.stationId]?.name || 'Station').split('—')[0].trim(),
         role: u.role,
         status: u.status,
@@ -190,7 +199,13 @@ export default function FleetTimelineView({
         runs,
         refurbished: Boolean(u.refurbished),
         repairMonths: u.repairMonths || 0,
+        repairTotalMonths: u.repairTotalMonths || u.repairMonths || 1,
+        shopLocation: u.shopLocation || null,
+        shopBayIndex: u.shopBayIndex || null,
         breakdownTitle: u.breakdownTitle || null,
+        recommissionMonths: u.recommissionMonths || 0,
+        donorMonths: u.donorMonths || 0,
+        donorTotalMonths: u.donorTotalMonths || 2,
         loanMonths: u.loanMonths || 0,
         loanedTo: u.loanedTo || null,
         etaMonths,
@@ -208,6 +223,8 @@ export default function FleetTimelineView({
       const pctDone = Math.max(5, Math.min(98, Math.round(((totalM - remM) / totalM) * 100)));
       const estDelivery = formatFutureMonth(monthIndex, remM);
 
+      const effStationId = getEffectiveOrderStationId(ord, fleet);
+
       return {
         isOrder: true,
         id: ord.id,
@@ -219,10 +236,10 @@ export default function FleetTimelineView({
         model: ord.model,
         category: ord.category,
         typeGroup: group,
-        stationId: ord.stationId,
-        stationShort: stationById[ord.stationId]?.isReserveLot
-          ? 'Reserve Lot'
-          : (stationById[ord.stationId]?.name || 'Station').split('—')[0].trim(),
+        stationId: effStationId,
+        stationShort: stationById[effStationId]?.isReserveLot
+          ? 'The Yard'
+          : (stationById[effStationId]?.name || 'Station').split('—')[0].trim(),
         role: 'On Order',
         status: 'On Order',
         condition: 100,
@@ -248,6 +265,10 @@ export default function FleetTimelineView({
       if (statusFilter === 'frontline') rows = rows.filter((r) => !r.isOrder && r.role === 'Frontline');
       else if (statusFilter === 'reserve') rows = rows.filter((r) => !r.isOrder && r.role === 'Reserve');
       else if (statusFilter === 'in-shop') rows = rows.filter((r) => !r.isOrder && r.status === 'In Shop');
+      else if (statusFilter === 'pending-queue') rows = rows.filter((r) => !r.isOrder && r.status === 'Pending Repair');
+      else if (statusFilter === 'cold-storage')
+        rows = rows.filter((r) => !r.isOrder && (r.status === 'Cold Storage' || r.status === 'Recommissioning'));
+      else if (statusFilter === 'parts-donor') rows = rows.filter((r) => !r.isOrder && r.status === 'Parts Donor');
       else if (statusFilter === 'on-loan') rows = rows.filter((r) => !r.isOrder && r.status === 'On Loan');
       else if (statusFilter === 'on-order') rows = rows.filter((r) => r.isOrder);
     }
@@ -343,7 +364,7 @@ export default function FleetTimelineView({
               : 'bg-slate-900 border-slate-800'
           }`}
         >
-          <span className="text-[10px] uppercase text-slate-400 font-bold">In Shop / On Loan</span>
+          <span className="text-[10px] uppercase text-slate-400 font-bold">Shop / Queue / Loan</span>
           <div
             className={`text-lg font-extrabold mt-0.5 ${
               summary.outOfServiceCount > 0 ? 'text-amber-300' : 'text-emerald-400'
@@ -352,7 +373,7 @@ export default function FleetTimelineView({
             {summary.outOfServiceCount} Out
           </div>
           <span className="text-[11px] text-slate-400">
-            {summary.inShopCount} In Shop • {summary.onLoanCount} On Loan
+            {summary.inShopCount} Shop • {summary.pendingQueueCount} Queued • {summary.onLoanCount} Loan
           </span>
         </div>
 
@@ -438,7 +459,10 @@ export default function FleetTimelineView({
               <option value="all">Status: All Active & On Order</option>
               <option value="frontline">Status: Frontline</option>
               <option value="reserve">Status: Reserve</option>
-              <option value="in-shop">Status: In Shop</option>
+              <option value="in-shop">Status: Maintenance Bay / Dealer</option>
+              <option value="pending-queue">Status: Pending Repair Queue</option>
+              <option value="cold-storage">Status: Cold Storage / Recomm.</option>
+              <option value="parts-donor">Status: Parts Donor</option>
               <option value="on-loan">Status: On Loan</option>
               <option value="on-order">Status: On Order (Undelivered)</option>
             </select>
@@ -449,10 +473,10 @@ export default function FleetTimelineView({
               aria-label="Filter by Station"
               className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
             >
-              <option value="all">Station: All Stations</option>
+              <option value="all">Station: All Facilities</option>
               {stations.map((st) => (
                 <option key={st.id} value={st.id}>
-                  {st.isReserveLot ? 'Station 4 — Reserve Lot' : st.name}
+                  {st.isReserveLot ? 'The Yard — Maintenance & Reserve' : st.name}
                 </option>
               ))}
             </select>
@@ -518,15 +542,31 @@ export default function FleetTimelineView({
                       </span>
                       {!row.isOrder && row.status !== 'Active' && (
                         <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
+                          className={`text-[10px] px-1.5 py-0.5 rounded font-bold border ${
                             row.status === 'On Loan'
-                              ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/40'
-                              : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                              ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40'
+                              : row.status === 'Cold Storage'
+                              ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                              : row.status === 'Parts Donor'
+                              ? 'bg-rose-500/20 text-rose-300 border-rose-500/50'
+                              : row.status === 'Pending Repair'
+                              ? 'bg-rose-500/20 text-rose-200 border-rose-500/45'
+                              : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
                           }`}
                         >
                           {row.status === 'On Loan'
                             ? `On Loan (${row.loanMonths}m)`
-                            : `In Shop (${row.repairMonths}m)`}
+                            : row.status === 'Cold Storage'
+                            ? 'Cold Storage'
+                            : row.status === 'Recommissioning'
+                            ? `Recomm. (${row.recommissionMonths}m)`
+                            : row.status === 'Parts Donor'
+                            ? `Parts Donor (${row.donorMonths}m)`
+                            : row.status === 'Pending Repair'
+                            ? 'Pending Queue'
+                            : row.shopLocation === 'yard-bay'
+                            ? `Yard Bay ${row.shopBayIndex || 1} (${row.repairMonths}m)`
+                            : `Dealer (${row.repairMonths}m)`}
                         </span>
                       )}
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-950 border border-slate-700 text-slate-300 font-semibold">
@@ -617,11 +657,16 @@ export default function FleetTimelineView({
                         </div>
                       </>
                     ) : row.status === 'In Shop' ? (
-                      /* B1. In Shop — Amber Return Countdown Bar */
+                      /* B1. In Shop (Yard Bay or OEM Dealer) — Amber Return Countdown Bar */
                       <>
                         <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
                           <span className="font-extrabold text-amber-300">
-                            In Shop — {row.repairMonths}m left • {row.breakdownTitle || 'Maintenance'}
+                            {row.shopLocation === 'yard-bay'
+                              ? `The Yard Bay ${row.shopBayIndex || 1}`
+                              : row.shopLocation === 'offsite-upfitter'
+                              ? 'Regional Body Shop'
+                              : `${row.brand} OEM Dealer`}{' '}
+                            — {row.repairMonths}m left • {row.breakdownTitle || 'Maintenance'}
                           </span>
                           <span className="text-slate-400 font-mono">
                             Est. Return: {formatFutureMonth(monthIndex, row.repairMonths)}
@@ -630,7 +675,19 @@ export default function FleetTimelineView({
                         <div className="h-3 rounded-full bg-slate-950 border border-amber-500/50 overflow-hidden">
                           <div
                             className="h-full bg-gradient-to-r from-amber-600 to-amber-400"
-                            style={{ width: `${Math.max(18, Math.min(90, 100 - row.repairMonths * 16))}%` }}
+                            style={{
+                              width: `${Math.max(
+                                15,
+                                Math.min(
+                                  92,
+                                  Math.round(
+                                    (((row.repairTotalMonths || 1) - row.repairMonths + 0.5) /
+                                      Math.max(1, row.repairTotalMonths || 1)) *
+                                      100
+                                  )
+                                )
+                              )}%`
+                            }}
                           />
                         </div>
                         <div className="flex flex-wrap justify-between gap-2 text-[11px] text-slate-400">
@@ -639,6 +696,93 @@ export default function FleetTimelineView({
                           </span>
                           <span>
                             <strong className={getConditionColor(row.condition)}>{Math.round(row.condition)}% Cond</strong> •{' '}
+                            <strong className="text-slate-200">{row.runs.toLocaleString()}</strong> lifetime runs
+                          </span>
+                        </div>
+                      </>
+                    ) : row.status === 'Pending Repair' ? (
+                      /* B1b. Pending Repair Queue */
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                          <span className="font-extrabold text-rose-300">
+                            Pending Repair Queue ({row.repairMonths}m needed) • {row.breakdownTitle || 'Awaiting Bay Triage'}
+                          </span>
+                          <span className="text-rose-200/80 font-mono">Awaiting Yard Triage</span>
+                        </div>
+                        <div className="h-3 rounded-full bg-slate-950 border border-dashed border-rose-500/60 overflow-hidden">
+                          <div className="h-full bg-rose-500/40 w-1/4" />
+                        </div>
+                        <div className="flex flex-wrap justify-between gap-2 text-[11px] text-slate-400">
+                          <span>Out of service — assign to Yard Bay, Swap to Lift, or Outsource to Dealer</span>
+                          <span>
+                            <strong className={getConditionColor(row.condition)}>{Math.round(row.condition)}% Cond</strong>
+                          </span>
+                        </div>
+                      </>
+                    ) : row.status === 'Cold Storage' || row.status === 'Recommissioning' ? (
+                      /* B1c. Cold Storage / Recommissioning */
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                          <span
+                            className={`font-extrabold ${
+                              row.status === 'Recommissioning' ? 'text-amber-300' : 'text-cyan-300'
+                            }`}
+                          >
+                            {row.status === 'Recommissioning'
+                              ? `Recommissioning from Cold Storage — ${row.recommissionMonths}m left`
+                              : 'Cold Storage (Mothballed at The Yard) — $0/mo PM'}
+                          </span>
+                          <span className="text-slate-400 font-mono">
+                            {row.status === 'Recommissioning'
+                              ? `Ready: ${formatFutureMonth(monthIndex, row.recommissionMonths)}`
+                              : '0 Wear • Non-Responding'}
+                          </span>
+                        </div>
+                        <div className="h-3 rounded-full bg-slate-950 border border-cyan-500/45 overflow-hidden">
+                          <div
+                            className={`h-full ${
+                              row.status === 'Recommissioning'
+                                ? 'bg-gradient-to-r from-cyan-500 to-amber-400 w-1/2'
+                                : 'bg-cyan-700/50 w-full'
+                            }`}
+                          />
+                        </div>
+                        <div className="flex flex-wrap justify-between gap-2 text-[11px] text-slate-400">
+                          <span>
+                            Age: <strong className="text-slate-200">{row.age} yrs</strong> • Condition:{' '}
+                            <strong className={getConditionColor(row.condition)}>{Math.round(row.condition)}%</strong>
+                          </span>
+                          <span>
+                            <strong className="text-slate-200">{row.runs.toLocaleString()}</strong> lifetime runs
+                          </span>
+                        </div>
+                      </>
+                    ) : row.status === 'Parts Donor' ? (
+                      /* B1d. Irreversible Parts Donor Strip Countdown */
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                          <span className="font-extrabold text-rose-300">
+                            Parts Donor (Irreversible) — {row.donorMonths}m left • Yields +1 {row.brand} Donor Kit
+                          </span>
+                          <span className="text-slate-400 font-mono">
+                            Completes: {formatFutureMonth(monthIndex, row.donorMonths)}
+                          </span>
+                        </div>
+                        <div className="h-3 rounded-full bg-slate-950 border border-rose-500/55 overflow-hidden">
+                          <div
+                            className="h-full bg-gradient-to-r from-rose-600 to-orange-400"
+                            style={{
+                              width: `${Math.round(
+                                (((row.donorTotalMonths || 2) - row.donorMonths + 0.5) /
+                                  (row.donorTotalMonths || 2)) *
+                                  100
+                              )}%`
+                            }}
+                          />
+                        </div>
+                        <div className="flex flex-wrap justify-between gap-2 text-[11px] text-slate-400">
+                          <span>Hull automatically scrapped on completion; stall freed</span>
+                          <span>
                             <strong className="text-slate-200">{row.runs.toLocaleString()}</strong> lifetime runs
                           </span>
                         </div>
@@ -789,6 +933,7 @@ export default function FleetTimelineView({
                 <option value="all">Disposition: All</option>
                 <option value="Auctioned">Disposition: Auctioned</option>
                 <option value="Direct Buyout">Disposition: Direct Buyout</option>
+                <option value="Parts Donor">Disposition: Parts Donor</option>
                 <option value="Condemned">Disposition: Condemned</option>
               </select>
 
@@ -810,10 +955,17 @@ export default function FleetTimelineView({
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
-                {filteredRetired.map((r) => (
+                {filteredRetired.map((r) => {
+                  const legendKey = `${r.id}-${r.retiredMonthIndex ?? 0}`;
+                  const isInducted = hallOfFameLegends.some(
+                    (l) => l.key === legendKey || l.retiredId === r.id
+                  );
+                  return (
                   <div
                     key={`ret-${r.id}-${r.retiredMonthIndex}`}
-                    className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between gap-2"
+                    className={`bg-slate-950 border rounded-xl p-3.5 flex flex-col justify-between gap-2 ${
+                      isInducted ? 'border-amber-500/50' : 'border-slate-800'
+                    }`}
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div>
@@ -823,6 +975,8 @@ export default function FleetTimelineView({
                             className={`text-[10px] px-2 py-0.5 rounded-full font-extrabold ${
                               r.disposition === 'Direct Buyout'
                                 ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                                : r.disposition === 'Parts Donor'
+                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                                 : r.disposition === 'Condemned'
                                 ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
                                 : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
@@ -854,12 +1008,27 @@ export default function FleetTimelineView({
                         <strong className="text-slate-200">{(r.finalRuns || 0).toLocaleString()}</strong> runs •{' '}
                         {Math.round(r.finalCondition || 0)}% cond
                       </span>
-                      <span className="text-slate-300 font-medium truncate max-w-[220px]">
-                        {r.buyerOrReason}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-slate-300 font-medium truncate max-w-[180px]">
+                          {r.buyerOrReason}
+                        </span>
+                        {onToggleHallOfFame && (
+                          <button
+                            onClick={() => onToggleHallOfFame(r)}
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold border cursor-pointer transition shrink-0 ${
+                              isInducted
+                                ? 'bg-amber-500/20 border-amber-400/60 text-amber-200 hover:bg-amber-500/30'
+                                : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+                            }`}
+                          >
+                            {isInducted ? '★ Hall of Fame' : '☆ Induct Legend'}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </>

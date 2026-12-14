@@ -4,18 +4,29 @@ import { Icons } from './Icons.jsx';
 import {
   APPARATUS_MODELS,
   BODY_OPTIONS,
+  BRUSH_TANK_OPTIONS,
+  BRUSH_UPFIT_OPTIONS,
   CAB_OPTIONS,
+  HAZMAT_TECH_OPTIONS,
   PUMP_OPTIONS,
+  SUV_UPFIT_OPTIONS,
+  TANKER_PUMP_OPTIONS,
+  TANKER_TANK_OPTIONS,
   TANK_OPTIONS
 } from '../data/apparatus.js';
 import {
   fmtMoney,
   fmtShortMoney,
   getConditionColor,
+  isBrush,
+  isCommandSuv,
   isEngine,
-  isHeavyRescue
+  isHazMat,
+  isHeavyRescue,
+  isTanker
 } from '../utils/format.js';
-import { getTier1PmReductionPct, isFireApparatus, normalizeFireBrand } from '../utils/standardization.js';
+import { getEffectiveOrderStationId } from '../utils/fleet.js';
+import { getTier1PmReductionPct, isOemStandardizable, normalizeFireBrand } from '../utils/standardization.js';
 
 const BUILDER_CATEGORIES = [
   { id: 'pumper', label: 'Engine / Pumper', sub: 'Custom & Commercial' },
@@ -23,10 +34,15 @@ const BUILDER_CATEGORIES = [
   { id: 'heavy-rescue', label: 'Heavy Rescue', sub: 'Tech Rescue & Light Tower' },
   { id: 'aerial-stick', label: 'Aerial Ladder', sub: "100'–107' Straight Stick" },
   { id: 'tower-ladder', label: 'Tower Ladder', sub: "95'–100' Platform Boom" },
+  { id: 'tanker', label: 'Tanker / Tender', sub: '2,000–3,000 Gal Shuttle' },
+  { id: 'hazmat', label: 'HazMat / Command', sub: 'Walk-In Mobile Command' },
+  { id: 'brush', label: 'Brush / Wildland', sub: 'Type 6 & Type 3 4x4' },
+  { id: 'command-suv', label: 'Battalion SUV', sub: '0 Bays • Parks Anywhere' },
   { id: 'ambulance', label: 'Ambulance / Medic', sub: 'Type I 4x4 & Type II Van' }
 ];
 
 export default function ProcurementTab({
+  fleet = [],
   stations,
   buildQueue,
   marketListings,
@@ -52,6 +68,8 @@ export default function ProcurementTab({
   setBuilderTank,
   builderBody,
   setBuilderBody,
+  builderUpfit,
+  setBuilderUpfit,
   builderQuantity,
   setBuilderQuantity,
   builderPayment,
@@ -62,8 +80,9 @@ export default function ProcurementTab({
   onOpenMarketPurchase,
   onResetUsedMarket
 }) {
-  const isFireModel = isFireApparatus(selectedModel.category);
-  const effectiveQty = isFireModel ? builderQuantity : 1;
+  const isStandardizableModel = isOemStandardizable(selectedModel.category);
+  const effectiveQty = isStandardizableModel ? builderQuantity : 1;
+  const isCustomCabModel = String(selectedModel.chassis || '').toLowerCase().includes('custom');
   const supplyCrunchEffect = activeEffects.find((e) => e.type === 'supply-crunch') || null;
   const supplyRetainerEffect = activeEffects.find((e) => e.type === 'supply-retainer') || null;
 
@@ -78,7 +97,7 @@ export default function ProcurementTab({
               <span>OEM Fire Apparatus Standardization (Brand Loyalty)</span>
             </h2>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              Fire rigs only (Ambulances excluded) •{' '}
+              Heavy fire OEMs (Engines, Aerials, Rescues, Tankers, HazMat — excludes Medics, Brush & SUVs) •{' '}
               <strong className="text-slate-200">Tier 1 (3 rigs):</strong> -5% OEM orders & -10–12% PM •{' '}
               <strong className="text-slate-200">Tier 2 (4+ rigs):</strong> -10% OEM orders, -20% PM, +3 ISO & -1m breakdown repairs
             </p>
@@ -218,7 +237,7 @@ export default function ProcurementTab({
             </span>
             <span>Select Apparatus Type</span>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
             {BUILDER_CATEGORIES.map((cat) => {
               const modelsInCat = APPARATUS_MODELS.filter((m) => m.category === cat.id);
               const minPrice = Math.min(...modelsInCat.map((m) => m.baseCost));
@@ -230,6 +249,7 @@ export default function ProcurementTab({
                     setBuilderCategory(cat.id);
                     setBuilderModelId(null);
                     setBuilderQuantity(1);
+                    setBuilderUpfit('standard');
                   }}
                   className={`p-3 rounded-xl border text-left cursor-pointer transition ${
                     isSelected
@@ -261,17 +281,18 @@ export default function ProcurementTab({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
               {APPARATUS_MODELS.filter((m) => m.category === builderCategory).map((m) => {
                 const isSelected = builderModelId === m.id;
-                const fireModel = isFireApparatus(m.category);
-                const normBrand = normalizeFireBrand(m.brand);
-                const brandInfo = fireModel ? standardization.getBrandInfo(normBrand) : null;
-                const hasSameMonthBundle = fireModel && monthlyOrderedBrands.includes(normBrand);
+                const stdModel = isOemStandardizable(m.category);
+                const normBrand = stdModel ? normalizeFireBrand(m.brand) : null;
+                const brandInfo = stdModel ? standardization.getBrandInfo(normBrand) : null;
+                const hasSameMonthBundle = stdModel && monthlyOrderedBrands.includes(normBrand);
 
                 return (
                   <button
                     key={m.id}
                     onClick={() => {
                       setBuilderModelId(m.id);
-                      if (!isFireApparatus(m.category)) setBuilderQuantity(1);
+                      setBuilderUpfit('standard');
+                      if (!isOemStandardizable(m.category)) setBuilderQuantity(1);
                       if (m.defaultPump) setBuilderPump(m.defaultPump);
                       if (m.defaultTank) setBuilderTank(m.defaultTank);
                     }}
@@ -334,7 +355,7 @@ export default function ProcurementTab({
                   Configure Specs & Order — {selectedModel.brand} {selectedModel.model}
                 </span>
               </div>
-              {isFireModel && builderLoyaltyInfo && builderLoyaltyInfo.tier > 0 && (
+              {isStandardizableModel && builderLoyaltyInfo && builderLoyaltyInfo.tier > 0 && (
                 <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-bold">
                   {builderLoyaltyInfo.brand} {builderLoyaltyInfo.tierLabel} Active (-{builderLoyaltyInfo.orderDiscountPct}% OEM)
                 </span>
@@ -344,8 +365,8 @@ export default function ProcurementTab({
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
               {/* Left Column: Configurator */}
               <div className="lg:col-span-7 space-y-3.5">
-                {/* Quantity Selector (Fire Apparatus Only) */}
-                {isFireModel && (
+                {/* Quantity Selector (Heavy Fire OEM Apparatus Only) */}
+                {isStandardizableModel && (
                   <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <div className="text-xs font-extrabold text-white">Order Quantity</div>
@@ -371,7 +392,181 @@ export default function ProcurementTab({
                   </div>
                 )}
 
-                {selectedModel.category !== 'ambulance' && (
+                {/* Category-Tailored Visual Spec Options */}
+                {isBrush(selectedModel.category) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-300 mb-1">Wildland Booster Tank</label>
+                      <select
+                        value={builderTank}
+                        onChange={(e) => setBuilderTank(Number(e.target.value))}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
+                      >
+                        {BRUSH_TANK_OPTIONS.map((t) => (
+                          <option key={t.gal} value={t.gal}>
+                            {t.label} {t.cost > 0 ? `(+${fmtShortMoney(t.cost)})` : '(Std)'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-300 mb-1">Wildland Upfit Package</label>
+                      <select
+                        value={builderUpfit}
+                        onChange={(e) => setBuilderUpfit(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
+                      >
+                        {BRUSH_UPFIT_OPTIONS.map((o) => (
+                          <option key={o.id} value={o.id}>
+                            {o.label} {o.cost > 0 ? `(+${fmtShortMoney(o.cost)})` : '(Std)'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                {isTanker(selectedModel.category) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-300 mb-1">Water Tank & Dump System</label>
+                      <select
+                        value={builderTank}
+                        onChange={(e) => setBuilderTank(Number(e.target.value))}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
+                      >
+                        {TANKER_TANK_OPTIONS.map((t) => (
+                          <option key={t.gal} value={t.gal}>
+                            {t.label} {t.cost > 0 ? `(+${fmtShortMoney(t.cost)})` : '(Std)'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-300 mb-1">Pump Module</label>
+                      <select
+                        value={builderPump}
+                        onChange={(e) => setBuilderPump(Number(e.target.value))}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
+                      >
+                        {TANKER_PUMP_OPTIONS.map((p) => (
+                          <option key={p.gpm} value={p.gpm}>
+                            {p.label} {p.cost > 0 ? `(+${fmtShortMoney(p.cost)})` : '(Std)'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-300 mb-1">Body Construction</label>
+                      <select
+                        value={builderBody}
+                        onChange={(e) => setBuilderBody(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
+                      >
+                        {BODY_OPTIONS.map((b) => (
+                          <option key={b.id} value={b.id}>
+                            {b.label} {b.cost > 0 ? `(+${fmtShortMoney(b.cost)})` : '(Std)'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {isCustomCabModel && (
+                      <div>
+                        <label className="block text-xs font-bold text-slate-300 mb-1">Cab Roof Height</label>
+                        <select
+                          value={builderCab}
+                          onChange={(e) => setBuilderCab(e.target.value)}
+                          className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
+                        >
+                          {CAB_OPTIONS.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.label} {c.cost > 0 ? `(+${fmtShortMoney(c.cost)})` : '(Std)'}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {isHazMat(selectedModel.category) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-bold text-slate-300 mb-1">
+                        HazMat & Mobile Command Tech Suite
+                      </label>
+                      <select
+                        value={builderUpfit}
+                        onChange={(e) => setBuilderUpfit(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
+                      >
+                        {HAZMAT_TECH_OPTIONS.map((o) => (
+                          <option key={o.id} value={o.id}>
+                            {o.label} {o.cost > 0 ? `(+${fmtShortMoney(o.cost)})` : '(Std)'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-300 mb-1">Body Construction</label>
+                      <select
+                        value={builderBody}
+                        onChange={(e) => setBuilderBody(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
+                      >
+                        {BODY_OPTIONS.map((b) => (
+                          <option key={b.id} value={b.id}>
+                            {b.label} {b.cost > 0 ? `(+${fmtShortMoney(b.cost)})` : '(Std)'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {isCustomCabModel && (
+                      <div>
+                        <label className="block text-xs font-bold text-slate-300 mb-1">Cab Roof Height</label>
+                        <select
+                          value={builderCab}
+                          onChange={(e) => setBuilderCab(e.target.value)}
+                          className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
+                        >
+                          {CAB_OPTIONS.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.label} {c.cost > 0 ? `(+${fmtShortMoney(c.cost)})` : '(Std)'}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {isCommandSuv(selectedModel.category) && (
+                  <div className="space-y-2.5">
+                    <div className="bg-emerald-950/35 border border-emerald-500/45 rounded-xl px-3 py-2 text-[11px] text-emerald-200 font-semibold">
+                      ✓ Command Driveway Parking — Battalion SUVs park at any station even when all apparatus bays are full (0 bays used).
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-300 mb-1">Battalion Command Upfit Package</label>
+                      <select
+                        value={builderUpfit}
+                        onChange={(e) => setBuilderUpfit(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
+                      >
+                        {SUV_UPFIT_OPTIONS.map((o) => (
+                          <option key={o.id} value={o.id}>
+                            {o.label} {o.cost > 0 ? `(+${fmtShortMoney(o.cost)})` : '(Std)'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                {selectedModel.category !== 'ambulance' &&
+                  !isBrush(selectedModel.category) &&
+                  !isTanker(selectedModel.category) &&
+                  !isHazMat(selectedModel.category) &&
+                  !isCommandSuv(selectedModel.category) && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-bold text-slate-300 mb-1">Cab Roof Height</label>
@@ -484,6 +679,10 @@ export default function ProcurementTab({
                       livery={selectedModel.category === 'ambulance' ? emsLivery || livery : livery}
                       callsign={preferredReplaceUnit?.callsign || ''}
                       cabStyle={builderQuote.cabLabel}
+                      upfitOption={builderUpfit}
+                      tankGal={builderTank}
+                      pumpGpm={builderPump}
+                      bodyMaterial={builderQuote.bodyLabel}
                       year={currentYear}
                       condition={100}
                       className="w-full h-28"
@@ -605,7 +804,8 @@ export default function ProcurementTab({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {buildQueue.map((ord) => {
               const pct = Math.round(((ord.totalMonths - ord.monthsRemaining) / ord.totalMonths) * 100);
-              const destSt = stations.find((s) => s.id === ord.stationId);
+              const effStId = getEffectiveOrderStationId(ord, fleet);
+              const destSt = stations.find((s) => s.id === effStId);
               return (
                 <div key={ord.id} className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2">
                   <div className="flex justify-between items-start text-xs">
@@ -688,6 +888,10 @@ export default function ProcurementTab({
                   model={item.model}
                   livery={{ ...(item.category === 'ambulance' ? emsLivery || livery : livery), ...item.sellerLivery, cadGrid: livery.cadGrid }}
                   cabStyle={item.cabStyle}
+                  upfitOption={item.upfitOption || 'standard'}
+                  tankGal={item.tankGal}
+                  pumpGpm={item.pumpGpm}
+                  bodyMaterial={item.bodyMaterial}
                   year={item.year}
                   condition={item.condition}
                   className="w-full h-24"

@@ -1,8 +1,20 @@
 import { APPARATUS_MODELS } from '../data/apparatus.js';
 import { REGIONAL_DEPARTMENTS } from '../data/liveries.js';
-import { fmtMoney, fmtShortMoney, isAerial, isEngine } from './format.js';
+import {
+  fmtMoney,
+  fmtShortMoney,
+  isAerial,
+  isBrush,
+  isCommandSuv,
+  isEngine,
+  isHazMat,
+  isTanker
+} from './format.js';
 import { getRefurbCost, getSalvageValue } from './fleet.js';
 import { isFireApparatus } from './standardization.js';
+import { estimateUnitRunsFallback } from './incidents.js';
+import { buildRetiredSnapshot } from './career.js';
+import { getOpenYardBayIndex, isUnitBlockedByAerialLift } from './yard.js';
 
 export function rollInitialDecisionCooldown() {
   return 2 + Math.floor(Math.random() * 2); // 2 to 3 months
@@ -27,11 +39,16 @@ function getApparatusTypeNoun(category) {
   if (category === 'ambulance') return 'ambulance';
   if (isAerial(category)) return 'aerial ladder';
   if (category === 'heavy-rescue') return 'heavy rescue';
+  if (isBrush(category)) return 'brush truck';
+  if (isTanker(category)) return 'tanker';
+  if (isHazMat(category)) return 'hazmat command unit';
+  if (isCommandSuv(category)) return 'battalion SUV';
   return 'engine';
 }
 
 export function buildCancelledDemoListing(town, model, currentYear) {
   const discountedPrice = Math.round((model.baseCost * 0.94 * 0.9) / 5000) * 5000;
+  const isCustomChassis = String(model.chassis || '').toLowerCase().includes('custom');
   return {
     id: `mkt-deal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     listingType: 'Dealer Special -10%',
@@ -51,7 +68,8 @@ export function buildCancelledDemoListing(town, model, currentYear) {
     pumpGpm: model.defaultPump,
     tankGal: model.defaultTank,
     aerialHeight: model.aerialHeight,
-    cabStyle: model.category === 'ambulance' ? model.chassis : '10" Raised Roof',
+    upfitOption: 'standard',
+    cabStyle: isCustomChassis ? '10" Raised Roof' : model.chassis || 'Standard',
     bodyMaterial: model.brand === 'Seagrave' ? '304L Stainless Steel' : 'Extruded Aluminum',
     durability: model.durability,
     maintFactor: model.maintFactor,
@@ -98,7 +116,7 @@ export function rollChiefDecision({
     .sort((a, b) => a.condition - b.condition);
 
   const overtimeEligible = fleet
-    .filter((u) => u.status === 'In Shop' && (u.repairMonths || 0) >= 2)
+    .filter((u) => u.status === 'In Shop' && u.shopLocation === 'yard-bay' && (u.repairMonths || 0) >= 2)
     .sort((a, b) => b.repairMonths - a.repairMonths);
 
   const hasCoopActive = activeEffects.some((e) => e.type === 'coop-iso');
@@ -134,7 +152,7 @@ export function rollChiefDecision({
             id: 'loan',
             label: 'Approve 3-Month Reserve Loan',
             detail: 'Marks selected reserve On Loan for 3 months (bay stays reserved)',
-            effectsText: '+$45k Operating • +4% Approval',
+            effectsText: '+$45k Operating • +2% Approval',
             costFund: null,
             costAmount: 0
           },
@@ -207,7 +225,7 @@ export function rollChiefDecision({
             id: 'join',
             label: 'Join Regional Co-Op',
             detail: 'Equips frontline companies with upgraded hose, TICs & SCBA',
-            effectsText: '-$28k Operating • +4% Approval • +3 ISO Bonus (12m)',
+            effectsText: '-$28k Operating • +2% Approval • +3 ISO Bonus (12m)',
             costFund: 'operating',
             costAmount: 28000
           },
@@ -243,7 +261,7 @@ export function rollChiefDecision({
             id: 'cohost',
             label: 'Co-Host Regional Drill',
             detail: `Overtime & consumables + -1% wear on ${picked.map((u) => u.callsign).join(' & ')}`,
-            effectsText: '-$12k Operating • -1% Cond (2 rigs) • +5% Approval',
+            effectsText: '-$12k Operating • -1% Cond (2 rigs) • +3% Approval',
             costFund: 'operating',
             costAmount: 12000
           },
@@ -344,7 +362,7 @@ export function rollChiefDecision({
             id: 'pull',
             label: `Pull ${target.callsign} for 1-Month Free Retrofit`,
             detail: `Places ${target.callsign} In Shop for 1 month at $0 cost`,
-            effectsText: '$0 Cost • 1m In Shop • +2% Approval',
+            effectsText: '$0 Cost • 1m In Shop • +1% Approval',
             costFund: null,
             costAmount: 0
           },
@@ -412,7 +430,7 @@ export function rollChiefDecision({
         id: 'cooperate',
         label: 'Cooperate & Return $35k Operating',
         detail: 'Earn strong goodwill with the Town Manager and Council',
-        effectsText: '-$35k Operating • +6% Council Approval',
+        effectsText: '-$35k Operating • +4% Council Approval',
         costFund: 'operating',
         costAmount: 35000
       },
@@ -444,7 +462,7 @@ export function rollChiefDecision({
             id: 'fund',
             label: `Fund Cab Upgrades on ${target.callsign}`,
             detail: `Immediate cab & ergonomics upgrade (+8% condition on ${target.callsign})`,
-            effectsText: `-$18k Operating • +8% Cond (${target.callsign}) • +4% Approval`,
+            effectsText: `-$18k Operating • +8% Cond (${target.callsign}) • +2% Approval`,
             costFund: 'operating',
             costAmount: 18000
           },
@@ -474,7 +492,7 @@ export function rollChiefDecision({
         id: 'host',
         label: 'Host Community Open House',
         detail: 'Covers event overtime, safety handouts, and refreshments',
-        effectsText: '-$8k Operating • +4% Council Approval',
+        effectsText: '-$8k Operating • +2% Council Approval',
         costFund: 'operating',
         costAmount: 8000
       },
@@ -502,15 +520,15 @@ export function rollChiefDecision({
         id: 'expedite',
         label: 'Pay $15k for Expedited Third-Party Testing',
         detail: 'Independent UL inspectors certify all frontline pumps & aerials before review',
-        effectsText: '-$15k Operating • Guaranteed Clean Pass (+4% Approval)',
+        effectsText: '-$15k Operating • Guaranteed Clean Pass (+2% Approval)',
         costFund: 'operating',
         costAmount: 15000
       },
       {
         id: 'stand',
         label: 'Let Current Fleet Stand on Its Own',
-        detail: `Passes cleanly (+5% Approval) if avg frontline condition ≥ 65%; otherwise cited (-6% Approval & -$10k Op). Current: ${avgFrontlineCond}%`,
-        effectsText: avgFrontlineCond >= 65 ? 'Likely Pass: +5% Approval' : 'Citation Risk: -6% Approval & -$10k Op',
+        detail: `Passes cleanly (+3% Approval) if avg frontline condition ≥ 65%; otherwise cited (-6% Approval & -$10k Op). Current: ${avgFrontlineCond}%`,
+        effectsText: avgFrontlineCond >= 65 ? 'Likely Pass: +3% Approval' : 'Citation Risk: -6% Approval & -$10k Op',
         costFund: null,
         costAmount: 0
       }
@@ -531,7 +549,7 @@ export function rollChiefDecision({
           id: 'winterize',
           label: 'Authorize Storm Winterization & Chains',
           detail: 'Shop overtime, auto-chains, anti-gel diesel & battery prep protects the fleet',
-          effectsText: '-$20k Operating • Fleet Protected • +2% Approval',
+          effectsText: '-$20k Operating • Fleet Protected • +1% Approval',
           costFund: 'operating',
           costAmount: 20000
         },
@@ -598,7 +616,7 @@ export function rollChiefDecision({
           detail: qualifiesFull
             ? 'Northbridge meets insurer excellence benchmarks!'
             : 'Requires Premium PM or ≥ 72% avg frontline condition',
-          effectsText: '+$40k Operating • +3% Approval',
+          effectsText: '+$40k Operating • +2% Approval',
           requiresFullQualification: true,
           qualified: qualifiesFull,
           costFund: null,
@@ -625,5 +643,392 @@ export function rollChiefDecision({
   return {
     ...pickRandom(pool),
     uid: `dec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+  };
+}
+
+// Pure resolver for all 15 Chief's Desk decisions (returns state deltas or an error string)
+export function resolveChiefDecisionOutcome({
+  decision: dec,
+  optionId,
+  meta = {},
+  fleet,
+  stations,
+  capitalFund,
+  operatingFund,
+  councilApproval,
+  avgFrontlineCond,
+  currentMonthName,
+  currentYear,
+  monthIndex
+}) {
+  if (!dec) return { error: 'No active decision.' };
+  const opt = dec.options.find((o) => o.id === optionId);
+  if (!opt) return { error: 'Invalid option.' };
+
+  if (opt.costFund === 'operating' && operatingFund < opt.costAmount) {
+    return { error: `Insufficient Operating Fund! Need ${fmtMoney(opt.costAmount)}.` };
+  }
+  if (opt.costFund === 'capital' && capitalFund < opt.costAmount) {
+    return { error: `Insufficient Capital Fund! Need ${fmtMoney(opt.costAmount)}.` };
+  }
+
+  let capDelta = 0;
+  let opDelta = 0;
+  let approvalDelta = 0;
+  let nextFleet = null;
+  let newRetiredRecord = null;
+  let removedUnitId = null;
+  let addedEffect = null;
+  let addedMarketListing = null;
+  let mutualAidDelta = 0;
+  let outcomeSummary = 'No impact.';
+  let tone = 'success';
+
+  switch (dec.id) {
+    case 'mutual-aid-loan': {
+      if (optionId === 'loan') {
+        const reserve =
+          fleet.find((u) => u.id === meta.selectedReserveId && u.status === 'Active' && u.role === 'Reserve') ||
+          fleet.find((u) => u.status === 'Active' && u.role === 'Reserve');
+        if (!reserve) return { error: 'No Active Reserve unit available to loan.' };
+        nextFleet = fleet.map((u) =>
+          u.id === reserve.id ? { ...u, status: 'On Loan', loanMonths: 3, loanedTo: dec.townName } : u
+        );
+        opDelta = 45000;
+        approvalDelta = 2;
+        mutualAidDelta = 1;
+        outcomeSummary = `Loaned ${reserve.callsign} to ${dec.townName} (3m) • +$45k Op, +2% Approval`;
+      } else {
+        outcomeSummary = 'Declined loan; kept reserve at home.';
+      }
+      break;
+    }
+
+    case 'direct-cash-buyout': {
+      if (optionId === 'sell') {
+        const target = fleet.find((u) => u.id === dec.targetUnitId);
+        if (!target) return { error: 'Target apparatus is no longer in the fleet.' };
+        nextFleet = fleet.filter((u) => u.id !== target.id);
+        removedUnitId = target.id;
+        newRetiredRecord = buildRetiredSnapshot(target, {
+          disposition: 'Direct Buyout',
+          retiredDate: `${currentMonthName} ${currentYear}`,
+          retiredMonthIndex: monthIndex,
+          finalMileage: target.mileage || 0,
+          finalRuns: estimateUnitRunsFallback(target, currentYear),
+          finalCondition: Math.round(target.condition || 0),
+          proceeds: dec.offerAmount,
+          buyerOrReason: dec.townName || 'Regional Department'
+        });
+        capDelta = dec.offerAmount;
+        outcomeSummary = `Sold ${target.callsign} to ${dec.townName} for +${fmtMoney(dec.offerAmount)} Capital`;
+      } else {
+        outcomeSummary = `Kept ${dec.targetCallsign} in Northbridge service.`;
+      }
+      break;
+    }
+
+    case 'bulk-equipment-coop': {
+      if (optionId === 'join') {
+        opDelta = -28000;
+        approvalDelta = 2;
+        mutualAidDelta = 1;
+        addedEffect = {
+          id: `eff-coop-${Date.now()}`,
+          type: 'coop-iso',
+          label: 'Regional Equipment Co-Op (+3 ISO)',
+          detail: `Joint hose, TIC & SCBA purchase with ${dec.townName}.`,
+          monthsLeft: 12,
+          isoBonus: 3
+        };
+        outcomeSummary = '-$28k Op • +2% Approval • +3 ISO Bonus (12m)';
+      } else {
+        outcomeSummary = 'Passed on regional equipment co-op.';
+      }
+      break;
+    }
+
+    case 'joint-training-drill': {
+      if (optionId === 'cohost') {
+        opDelta = -12000;
+        approvalDelta = 3;
+        mutualAidDelta = 1;
+        const idSet = new Set(dec.drillUnitIds || []);
+        nextFleet = fleet.map((u) =>
+          idSet.has(u.id) ? { ...u, condition: Math.max(15, +(u.condition - 1).toFixed(1)) } : u
+        );
+        outcomeSummary = `-$12k Op • -1% Cond on ${(dec.drillCallsigns || []).join(' & ')} • +3% Approval`;
+      } else {
+        outcomeSummary = 'Declined joint training drill.';
+      }
+      break;
+    }
+
+    case 'oem-supply-crunch': {
+      if (optionId === 'retainer') {
+        capDelta = -35000;
+        addedEffect = {
+          id: `eff-retainer-${Date.now()}`,
+          type: 'supply-retainer',
+          label: 'OEM Dealer Price-Lock Retainer',
+          detail: 'Locked in pre-tariff pricing & factory lead times.',
+          monthsLeft: 6
+        };
+        outcomeSummary = '-$35k Capital • Protected from Supply Crunch (6m)';
+      } else {
+        addedEffect = {
+          id: `eff-crunch-${Date.now()}`,
+          type: 'supply-crunch',
+          label: 'OEM Supply Chain Crunch (+8% Price / +4m Build)',
+          detail: 'Affects new custom OEM orders only; Used/Demo market unaffected.',
+          monthsLeft: 6
+        };
+        outcomeSummary = 'Supply Crunch active (+8% price / +4m lead time for 6m)';
+        tone = 'error';
+      }
+      break;
+    }
+
+    case 'cancelled-neighbor-order': {
+      if (optionId === 'accept') {
+        const model = APPARATUS_MODELS.find((m) => m.id === dec.demoModelId) || APPARATUS_MODELS[0];
+        addedMarketListing = buildCancelledDemoListing(dec.demoTown, model, currentYear);
+        outcomeSummary = `Added 10%-off ${model.brand} ${model.model} (${fmtShortMoney(addedMarketListing.price)}) to Used & Demo Market`;
+      } else {
+        outcomeSummary = 'Passed on dealer cancelled-order allocation.';
+      }
+      break;
+    }
+
+    case 'oem-safety-recall': {
+      if (optionId === 'pull') {
+        const target = fleet.find((u) => u.id === dec.targetUnitId);
+        const aerialBlocked = isUnitBlockedByAerialLift(target, stations);
+        const openBay = !aerialBlocked ? getOpenYardBayIndex(fleet, stations) : null;
+        const entersBayNow = Boolean(openBay);
+        nextFleet = fleet.map((u) =>
+          u.id === dec.targetUnitId
+            ? {
+                ...u,
+                status: entersBayNow ? 'In Shop' : 'Pending Repair',
+                shopLocation: entersBayNow ? 'yard-bay' : null,
+                shopBayIndex: openBay,
+                shopJobType: 'recall',
+                repairMonths: 1,
+                repairTotalMonths: 1,
+                shopBaseCost: 0,
+                shopPaid: true,
+                shopCostFund: 'operating',
+                donorKitApplied: false,
+                breakdownTitle: 'OEM Safety Recall Retrofit'
+              }
+            : u
+        );
+        approvalDelta = 1;
+        outcomeSummary = entersBayNow
+          ? `${dec.targetCallsign} placed in Yard Bay ${openBay} for 1m free retrofit • +1% Approval`
+          : `${dec.targetCallsign} queued in The Yard for 1m free retrofit • +1% Approval`;
+      } else {
+        addedEffect = {
+          id: `eff-recall-${Date.now()}`,
+          type: 'recall-risk',
+          unitId: dec.targetUnitId,
+          callsign: dec.targetCallsign,
+          label: `Deferred Recall: ${dec.targetCallsign}`,
+          detail: 'Elevated breakdown probability (2.3x) until retrofit expires.',
+          monthsLeft: 6,
+          breakMult: 2.3
+        };
+        outcomeSummary = `Deferred recall on ${dec.targetCallsign} — elevated breakdown risk (6m)`;
+        tone = 'error';
+      }
+      break;
+    }
+
+    case 'upfitter-refurb-slot': {
+      if (optionId === 'refurb') {
+        const target = fleet.find((u) => u.id === dec.targetUnitId);
+        if (!target) return { error: 'Target apparatus is no longer available.' };
+        const targetYear = Math.max(target.year, Math.min(currentYear - 1, target.year + 7));
+        capDelta = -dec.discountedCost;
+        nextFleet = fleet.map((u) =>
+          u.id === target.id
+            ? {
+                ...u,
+                status: 'In Shop',
+                shopLocation: 'offsite-upfitter',
+                shopBayIndex: null,
+                shopJobType: 'refurb',
+                repairMonths: 5,
+                repairTotalMonths: 5,
+                shopBaseCost: dec.discountedCost,
+                shopPaid: true,
+                shopCostFund: 'capital',
+                donorKitApplied: false,
+                breakdownTitle: 'Discounted OEM Refurbishment (Regional Body Shop, 25% Off)',
+                pendingShopOutcome: { type: 'refurb', targetCond: 94, targetYear }
+              }
+            : u
+        );
+        outcomeSummary = `${target.callsign} sent for 25%-off Refurb (-${fmtMoney(dec.discountedCost)} Cap, 5m)`;
+      } else {
+        outcomeSummary = `Passed on discounted refurb slot for ${dec.targetCallsign}.`;
+      }
+      break;
+    }
+
+    case 'budget-squeeze': {
+      if (optionId === 'cooperate') {
+        opDelta = -35000;
+        approvalDelta = 4;
+        outcomeSummary = '-$35k Operating • +4% Council Approval';
+      } else {
+        approvalDelta = -5;
+        outcomeSummary = 'Kept $35k Operating • -5% Council Approval';
+        tone = 'error';
+      }
+      break;
+    }
+
+    case 'union-grievance': {
+      if (optionId === 'fund') {
+        opDelta = -18000;
+        approvalDelta = 2;
+        nextFleet = fleet.map((u) =>
+          u.id === dec.targetUnitId ? { ...u, condition: Math.min(100, Math.round(u.condition + 8)) } : u
+        );
+        outcomeSummary = `-$18k Op • +8% Cond on ${dec.targetCallsign} • +2% Approval`;
+      } else {
+        approvalDelta = -4;
+        outcomeSummary = `Deferred ${dec.targetCallsign} cab upgrades • -4% Approval`;
+        tone = 'error';
+      }
+      break;
+    }
+
+    case 'community-open-house': {
+      if (optionId === 'host') {
+        opDelta = -8000;
+        approvalDelta = 2;
+        outcomeSummary = '-$8k Operating • +2% Council Approval';
+      } else {
+        approvalDelta = -2;
+        outcomeSummary = 'Declined Open House • -2% Council Approval';
+        tone = 'error';
+      }
+      break;
+    }
+
+    case 'fire-marshal-audit': {
+      if (optionId === 'expedite') {
+        opDelta = -15000;
+        approvalDelta = 2;
+        outcomeSummary = '-$15k Operating • Clean Audit Pass (+2% Approval)';
+      } else if (avgFrontlineCond >= 65) {
+        approvalDelta = 3;
+        outcomeSummary = `Passed Audit on Fleet Merit (${avgFrontlineCond}% avg) • +3% Approval`;
+      } else {
+        opDelta = -10000;
+        approvalDelta = -6;
+        outcomeSummary = `Audit Citation (${avgFrontlineCond}% avg < 65%) • -6% Approval, -$10k Op`;
+        tone = 'error';
+      }
+      break;
+    }
+
+    case 'noreaster-alert': {
+      if (optionId === 'winterize') {
+        opDelta = -20000;
+        approvalDelta = 1;
+        outcomeSummary = '-$20k Operating • Fleet Protected • +1% Approval';
+      } else {
+        const frontlineActive = fleet.filter((u) => u.status === 'Active' && u.role === 'Frontline');
+        if (Math.random() < 0.65 && frontlineActive.length > 0) {
+          const hitCount = Math.min(frontlineActive.length, Math.random() < 0.5 ? 1 : 2);
+          const victims = [...frontlineActive].sort(() => Math.random() - 0.5).slice(0, hitCount);
+          const victimMap = {};
+          victims.forEach((v) => {
+            victimMap[v.id] = {
+              months: Math.random() < 0.55 ? 1 : 2,
+              cost: (6 + Math.floor(Math.random() * 7)) * 1000
+            };
+          });
+          nextFleet = fleet.map((u) =>
+            victimMap[u.id]
+              ? {
+                  ...u,
+                  status: 'Pending Repair',
+                  shopLocation: null,
+                  shopBayIndex: null,
+                  shopJobType: 'breakdown',
+                  repairMonths: victimMap[u.id].months,
+                  repairTotalMonths: victimMap[u.id].months,
+                  shopBaseCost: victimMap[u.id].cost,
+                  shopPaid: false,
+                  shopCostFund: 'operating',
+                  donorKitApplied: false,
+                  breakdownTitle: "Nor'easter Storm Damage & Freeze Failure",
+                  pendingShopOutcome: null,
+                  condition: Math.max(15, Math.round(u.condition - 4))
+                }
+              : u
+          );
+          outcomeSummary = `Storm Breakdown! ${victims.map((v) => v.callsign).join(' & ')} sent to The Yard Pending Repair Queue`;
+          tone = 'error';
+        } else {
+          outcomeSummary = 'Northbridge weathered the Nor’easter cleanly with zero breakdowns!';
+        }
+      }
+      break;
+    }
+
+    case 'shop-overtime-push': {
+      if (optionId === 'overtime') {
+        opDelta = -10000;
+        nextFleet = fleet.map((u) =>
+          u.id === dec.targetUnitId && u.status === 'In Shop'
+            ? { ...u, repairMonths: Math.max(1, (u.repairMonths || 2) - 1) }
+            : u
+        );
+        outcomeSummary = `-$10k Op • Shaved 1m off ${dec.targetCallsign}'s shop repair`;
+      } else {
+        outcomeSummary = 'Kept standard shop schedule.';
+      }
+      break;
+    }
+
+    case 'insurer-safety-rebate': {
+      if (optionId === 'full-rebate') {
+        if (!dec.qualifiesFull) {
+          return { error: 'Requires Premium PM or ≥ 72% average frontline condition.' };
+        }
+        opDelta = 40000;
+        approvalDelta = 2;
+        outcomeSummary = '+$40k Operating Rebate • +2% Council Approval';
+      } else {
+        opDelta = 12000;
+        outcomeSummary = '+$12k Operating (Standard Safety Review Rebate)';
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+
+  return {
+    error: null,
+    choiceLabel: opt.label,
+    capDelta,
+    opDelta,
+    nextApproval: Math.max(15, Math.min(100, councilApproval + approvalDelta)),
+    nextFleet,
+    newRetiredRecord,
+    removedUnitId,
+    addedEffect,
+    addedMarketListing,
+    mutualAidDelta,
+    outcomeSummary,
+    tone
   };
 }

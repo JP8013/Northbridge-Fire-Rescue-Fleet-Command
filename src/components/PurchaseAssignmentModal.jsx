@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import ApparatusSVG from './ApparatusSVG.jsx';
 import { Icons } from './Icons.jsx';
-import { fmtMoney, fmtShortMoney, getConditionColor, isAerial } from '../utils/format.js';
+import { fmtMoney, fmtShortMoney, getConditionColor, isAerial, isCommandSuv } from '../utils/format.js';
 import {
   checkReplacementTargetCompatibility,
   getApparatusTypeGroup,
@@ -79,6 +79,9 @@ export default function PurchaseAssignmentModal({
 
     // Pick best open station for Add mode
     const findOpenStationId = (extraCounts) => {
+      if (isCommandSuv(category)) {
+        return stations[0]?.id || 'st1';
+      }
       for (const st of stations) {
         const occ = getStationOccupancy({ st, fleet, buildQueue, includeQueue: true });
         const usedExtra = extraCounts[st.id] || 0;
@@ -252,7 +255,10 @@ export default function PurchaseAssignmentModal({
   const formatStationOption = (st) => {
     const occ = getStationOccupancy({ st, fleet, buildQueue, includeQueue: true });
     if (st.isReserveLot) {
-      return `${st.name} (${occ.openBays} open / ${occ.usable} Spaces)`;
+      return `${st.name} (${occ.openBays} open / ${occ.usable} Reserve Stalls)`;
+    }
+    if (isCommandSuv(category)) {
+      return `${st.name} (Command Driveway • 0 Bays Used)`;
     }
     return `${st.name} (${occ.openBays} open / ${occ.usable} Bays • ${occ.openAerialBays} Aerial open)`;
   };
@@ -260,7 +266,7 @@ export default function PurchaseAssignmentModal({
   const getStationShort = (stId) => {
     const st = stations.find((s) => s.id === stId);
     if (!st) return 'Station';
-    return st.isReserveLot ? 'Reserve Lot' : st.name.split('—')[0].trim();
+    return st.isReserveLot ? 'The Yard' : st.name.split('—')[0].trim();
   };
 
   return (
@@ -312,6 +318,10 @@ export default function PurchaseAssignmentModal({
                 livery={previewLivery}
                 callsign={assignments[0]?.callsign || ''}
                 cabStyle={isMarket ? request.listing.cabStyle : request.builderQuote.cabLabel}
+                upfitOption={isMarket ? request.listing.upfitOption || 'standard' : request.builderUpfit || 'standard'}
+                tankGal={isMarket ? request.listing.tankGal : request.builderTank}
+                pumpGpm={isMarket ? request.listing.pumpGpm : request.builderPump}
+                bodyMaterial={isMarket ? request.listing.bodyMaterial : request.builderQuote.bodyLabel}
                 year={isMarket ? request.listing.year : currentYear}
                 condition={isMarket ? request.listing.condition : 100}
                 className="w-full h-20"
@@ -442,7 +452,7 @@ export default function PurchaseAssignmentModal({
                         <span>Add to Fleet (New Bay)</span>
                       </div>
                       <div className="text-[10px] text-slate-400 mt-0.5">
-                        Keep all existing rigs; assign to an open bay or Reserve Lot
+                        Keep all existing rigs; assign to an open bay or The Yard
                       </div>
                     </button>
                   </div>
@@ -469,8 +479,14 @@ export default function PurchaseAssignmentModal({
                               const unavailLabel =
                                 compat.code === 'on-loan'
                                   ? 'On Loan'
+                                  : compat.code === 'parts-donor'
+                                  ? 'Parts Donor'
+                                  : compat.code === 'recommissioning'
+                                  ? 'Recommissioning'
                                   : compat.code === 'already-replacing'
                                   ? 'Already Replacing'
+                                  : compat.code === 'no-open-bay'
+                                  ? 'Station Full'
                                   : 'No Aerial Bay';
                               const statusTag = !compat.ok
                                 ? ` [${unavailLabel}]`
@@ -519,12 +535,12 @@ export default function PurchaseAssignmentModal({
                                   : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
                               }`}
                             >
-                              <div className="text-xs font-extrabold">Move to Reserve Lot</div>
+                              <div className="text-xs font-extrabold">Move to The Yard (Ready-Line)</div>
                               <div className="text-[10px] text-slate-400 mt-0.5">
                                 {sameCallsign
                                   ? `Renumbered to ${previewOldRenamed}`
                                   : `Keeps callsign ${targetUnit.callsign}`}{' '}
-                                • Reserve Lot: {reserveLotOcc ? `${reserveLotOcc.openBays}/${reserveLotOcc.usable} open` : '—'}
+                                • The Yard: {reserveLotOcc ? `${reserveLotOcc.openBays}/${reserveLotOcc.usable} stalls open` : '—'}
                               </div>
                             </button>
 
@@ -565,8 +581,8 @@ export default function PurchaseAssignmentModal({
                               ) →{' '}
                               {slot.oldDisposition === 'reserve' ? (
                                 <span className="text-amber-300 font-semibold">
-                                  Reserve Lot as {previewOldRenamed}
-                                  {!isImmediate && ' (auto-auctions if Reserve Lot is full on delivery)'}
+                                  The Yard as {previewOldRenamed}
+                                  {!isImmediate && ' (auto-auctions if The Yard 6/6 stalls are full on delivery)'}
                                 </span>
                               ) : (
                                 <span className="text-emerald-300 font-semibold">
@@ -583,7 +599,7 @@ export default function PurchaseAssignmentModal({
                     <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
                       <div className="sm:col-span-8">
                         <label className="block text-[11px] font-bold text-slate-300 mb-1">
-                          Destination Station / Reserve Lot
+                          Destination Station / The Yard
                         </label>
                         <select
                           value={slot.stationId}

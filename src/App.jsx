@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 
 import { INITIAL_LOG_MESSAGE, MONTHS, SAVE_STORAGE_KEY } from './data/constants.js';
 import { INITIAL_DIRECTIVES, INITIAL_STATIONS, STATION_PROJECTS } from './data/stations.js';
@@ -6,7 +6,17 @@ import { DEFAULT_LIVERY } from './data/liveries.js';
 import { APPARATUS_MODELS } from './data/apparatus.js';
 import { INITIAL_FLEET } from './data/initialFleet.js';
 
-import { fmtMoney, fmtShortMoney, isAerial, isEngine, isHeavyRescue } from './utils/format.js';
+import {
+  fmtMoney,
+  fmtShortMoney,
+  isAerial,
+  isBrush,
+  isCommandSuv,
+  isEngine,
+  isHazMat,
+  isHeavyRescue,
+  isTanker
+} from './utils/format.js';
 import { generateMarketListings } from './utils/market.js';
 import {
   checkStationCapacity,
@@ -19,11 +29,23 @@ import {
   getRefurbCost,
   getSalvageValue,
   getStationOccupancy,
+  isDirectiveUnlocked,
   validatePurchaseAssignments
 } from './utils/fleet.js';
 import {
+  COLD_STORAGE_PREP_FEE,
+  DONOR_STRIP_MONTHS,
+  RECOMMISSION_MONTHS,
+  YARD_STATION_ID,
+  computeInHouseBayQuote,
+  getBrokenAuctionValue,
+  getDealerOutsourceCost,
+  getOpenYardBayIndex,
+  isUnitBlockedByAerialLift
+} from './utils/yard.js';
+import {
   computeOemStandardization,
-  isFireApparatus,
+  isOemStandardizable,
   normalizeFireBrand
 } from './utils/standardization.js';
 import {
@@ -32,11 +54,23 @@ import {
   rollInitialIncidentCooldown
 } from './utils/incidents.js';
 import {
-  buildCancelledDemoListing,
+  resolveChiefDecisionOutcome,
   rollInitialDecisionCooldown
 } from './utils/decisions.js';
+import {
+  INITIAL_YEARLY_METRICS,
+  clampStance,
+  generateBudgetHearing,
+  resolveBudgetVote
+} from './utils/budgetHearing.js';
+import {
+  HALL_OF_FAME_CAP,
+  INITIAL_CAREER_STATS,
+  buildRetiredSnapshot,
+  evaluateTrophies
+} from './utils/career.js';
 import { advanceMonthSimulation } from './utils/simulation.js';
-import { decodeSaveCode, encodeSaveCode } from './utils/saveSystem.js';
+import { decodeSaveCode, encodeSaveCode, hydrateSavePayload } from './utils/saveSystem.js';
 
 import { Icons } from './components/Icons.jsx';
 import Header from './components/Header.jsx';
@@ -51,27 +85,29 @@ import LiveryModal from './components/LiveryModal.jsx';
 import SaveModal from './components/SaveModal.jsx';
 import DecisionModal from './components/DecisionModal.jsx';
 import PurchaseAssignmentModal from './components/PurchaseAssignmentModal.jsx';
+import BudgetHearingModal from './components/BudgetHearingModal.jsx';
 
 export default function App() {
   // Core Simulation State
   const [monthIndex, setMonthIndex] = useState(0); // 0 = Jan 2026
   const [capitalFund, setCapitalFund] = useState(1150000);
   const [operatingFund, setOperatingFund] = useState(340000);
-  const [annualCapitalBudget] = useState(650000);
+  const [annualCapitalBudget, setAnnualCapitalBudget] = useState(650000);
   const [annualOperatingBudget, setAnnualOperatingBudget] = useState(420000);
   const [pmLevel, setPmLevel] = useState('standard'); // minimal | standard | premium
-  const [councilApproval, setCouncilApproval] = useState(72);
+  const [councilApproval, setCouncilApproval] = useState(70);
   const [bondPitchedThisYear, setBondPitchedThisYear] = useState(false);
 
   const [stations, setStations] = useState(INITIAL_STATIONS);
   const [directives, setDirectives] = useState(INITIAL_DIRECTIVES);
   const [approvedPermits, setApprovedPermits] = useState([]);
-  const [permitPitchedThisYear, setPermitPitchedThisYear] = useState(false);
+  const [lastPermitYear, setLastPermitYear] = useState(null);
   const [permitStationId, setPermitStationId] = useState('st2');
   const [permitProjectType, setPermitProjectType] = useState('add-standard');
 
   const [fleet, setFleet] = useState(INITIAL_FLEET);
   const [retiredFleet, setRetiredFleet] = useState([]);
+  const [donorPartsKits, setDonorPartsKits] = useState({});
   const [buildQueue, setBuildQueue] = useState([]);
   const [leases, setLeases] = useState([]);
   const [grants, setGrants] = useState([]);
@@ -85,6 +121,14 @@ export default function App() {
   const [lastDecisionId, setLastDecisionId] = useState(null);
   const [decisionHistory, setDecisionHistory] = useState([]);
   const [activeEffects, setActiveEffects] = useState([]);
+  const [activeBudgetHearing, setActiveBudgetHearing] = useState(null);
+  const [showBudgetHearingModal, setShowBudgetHearingModal] = useState(false);
+  const [budgetHearingHistory, setBudgetHearingHistory] = useState([]);
+  const [yearlyMetrics, setYearlyMetrics] = useState(INITIAL_YEARLY_METRICS);
+  const [careerStats, setCareerStats] = useState(INITIAL_CAREER_STATS);
+  const [unlockedTrophies, setUnlockedTrophies] = useState({});
+  const [unreadTrophyCount, setUnreadTrophyCount] = useState(0);
+  const [hallOfFameLegends, setHallOfFameLegends] = useState([]);
   const [marketListings, setMarketListings] = useState(() => generateMarketListings(2026));
   const [livery, setLivery] = useState(DEFAULT_LIVERY);
   const [emsLivery, setEmsLivery] = useState(DEFAULT_LIVERY);
@@ -92,6 +136,8 @@ export default function App() {
   // UI Navigation & Modal State
   const [activeTab, setActiveTab] = useState('stations'); // stations | procurement | finance | desk
   const [stationsViewMode, setStationsViewMode] = useState('stations'); // stations | timeline
+  const [deskViewMode, setDeskViewMode] = useState('desk'); // desk | career
+  const suppressTrophyPopupsRef = useRef(true);
   const [selectedUnitId, setSelectedUnitId] = useState(null);
   const [managingStationId, setManagingStationId] = useState(null);
   const [showUnitLiveryEditor, setShowUnitLiveryEditor] = useState(false);
@@ -112,6 +158,7 @@ export default function App() {
   const [builderPump, setBuilderPump] = useState(1500);
   const [builderTank, setBuilderTank] = useState(750);
   const [builderBody, setBuilderBody] = useState('alum');
+  const [builderUpfit, setBuilderUpfit] = useState('standard');
   const [builderQuantity, setBuilderQuantity] = useState(1);
   const [builderPayment, setBuilderPayment] = useState('lease'); // outright | lease
   const [purchaseRequest, setPurchaseRequest] = useState(null);
@@ -142,6 +189,7 @@ export default function App() {
     monthIndex,
     capitalFund,
     operatingFund,
+    annualCapitalBudget,
     annualOperatingBudget,
     pmLevel,
     councilApproval,
@@ -149,9 +197,10 @@ export default function App() {
     stations,
     directives,
     approvedPermits,
-    permitPitchedThisYear,
+    lastPermitYear,
     fleet,
     retiredFleet,
+    donorPartsKits,
     buildQueue,
     leases,
     grants,
@@ -164,6 +213,12 @@ export default function App() {
     lastDecisionId,
     decisionHistory,
     activeEffects,
+    activeBudgetHearing,
+    budgetHearingHistory,
+    yearlyMetrics,
+    careerStats,
+    unlockedTrophies,
+    hallOfFameLegends,
     marketListings,
     livery,
     emsLivery,
@@ -171,110 +226,53 @@ export default function App() {
   });
 
   const applySavePayload = (data) => {
-    if (!data || typeof data !== 'object' || !Array.isArray(data.fleet)) {
-      throw new Error('Invalid save data format.');
-    }
-    setMonthIndex(typeof data.monthIndex === 'number' ? data.monthIndex : 0);
-    setCapitalFund(typeof data.capitalFund === 'number' ? data.capitalFund : 1150000);
-    setOperatingFund(typeof data.operatingFund === 'number' ? data.operatingFund : 340000);
-    setAnnualOperatingBudget(typeof data.annualOperatingBudget === 'number' ? data.annualOperatingBudget : 420000);
-    setPmLevel(data.pmLevel || 'standard');
-    setCouncilApproval(typeof data.councilApproval === 'number' ? data.councilApproval : 72);
-    setBondPitchedThisYear(Boolean(data.bondPitchedThisYear));
-    const hydratedYear = 2026 + Math.floor((typeof data.monthIndex === 'number' ? data.monthIndex : 0) / 12);
-    if (Array.isArray(data.stations) && data.stations.length > 0) {
-      const mergedStations = data.stations.map((s) => {
-        const def = INITIAL_STATIONS.find((x) => x.id === s.id);
-        return def
-          ? {
-              ...def,
-              ...s,
-              wearFactor: typeof s.wearFactor === 'number' ? s.wearFactor : def.wearFactor,
-              callProfile: s.callProfile || def.callProfile
-            }
-          : s;
-      });
-      setStations(mergedStations);
-    } else {
-      setStations(INITIAL_STATIONS);
-    }
-    if (Array.isArray(data.directives) && data.directives.length > 0) {
-      const existingIds = new Set(data.directives.map((d) => d.id));
-      const mergedDirectives = [
-        ...data.directives,
-        ...INITIAL_DIRECTIVES.filter((d) => !existingIds.has(d.id))
-      ].sort((a, b) => a.unlockMonth - b.unlockMonth);
-      setDirectives(mergedDirectives);
-    } else {
-      setDirectives(INITIAL_DIRECTIVES);
-    }
-    setApprovedPermits(Array.isArray(data.approvedPermits) ? data.approvedPermits : []);
-    setPermitPitchedThisYear(Boolean(data.permitPitchedThisYear));
-    setFleet(
-      data.fleet.map((u) => {
-        const initMatch = INITIAL_FLEET.find((x) => x.id === u.id);
-        const hasRuns = typeof u.runs === 'number' && !Number.isNaN(u.runs);
-        const hasLastRuns = typeof u.lastMonthRuns === 'number' && !Number.isNaN(u.lastMonthRuns);
-        return {
-          ...u,
-          runs: hasRuns
-            ? u.runs
-            : initMatch && hydratedYear === 2026
-            ? initMatch.runs
-            : estimateUnitRunsFallback(u, hydratedYear),
-          lastMonthRuns: hasLastRuns
-            ? u.lastMonthRuns
-            : initMatch && (typeof data.monthIndex !== 'number' || data.monthIndex === 0)
-            ? initMatch.lastMonthRuns
-            : 0
-        };
-      })
-    );
-    setBuildQueue(Array.isArray(data.buildQueue) ? data.buildQueue : []);
-    setRetiredFleet(Array.isArray(data.retiredFleet) ? data.retiredFleet : []);
-    setLeases(Array.isArray(data.leases) ? data.leases : []);
-    setGrants(Array.isArray(data.grants) ? data.grants : []);
-    setMonthlyOrderedBrands(
-      Array.isArray(data.monthlyOrderedBrands) ? data.monthlyOrderedBrands : []
-    );
-    setStationCallStats(
-      data.stationCallStats && typeof data.stationCallStats === 'object'
-        ? { ...INITIAL_STATION_CALL_STATS, ...data.stationCallStats }
-        : INITIAL_STATION_CALL_STATS
-    );
-    setNextIncidentCooldown(
-      typeof data.nextIncidentCooldown === 'number'
-        ? data.nextIncidentCooldown
-        : rollInitialIncidentCooldown()
-    );
-    setLastMajorIncident(data.lastMajorIncident || null);
-    setActiveDecision(data.activeDecision || null);
+    const s = hydrateSavePayload(data);
+    suppressTrophyPopupsRef.current = true;
+    setMonthIndex(s.monthIndex);
+    setCapitalFund(s.capitalFund);
+    setOperatingFund(s.operatingFund);
+    setAnnualCapitalBudget(s.annualCapitalBudget);
+    setAnnualOperatingBudget(s.annualOperatingBudget);
+    setPmLevel(s.pmLevel);
+    setCouncilApproval(s.councilApproval);
+    setBondPitchedThisYear(s.bondPitchedThisYear);
+    setStations(s.stations);
+    setDirectives(s.directives);
+    setApprovedPermits(s.approvedPermits);
+    setLastPermitYear(s.lastPermitYear);
+    setFleet(s.fleet);
+    setBuildQueue(s.buildQueue);
+    setRetiredFleet(s.retiredFleet);
+    setDonorPartsKits(s.donorPartsKits);
+    setLeases(s.leases);
+    setGrants(s.grants);
+    setMonthlyOrderedBrands(s.monthlyOrderedBrands);
+    setStationCallStats(s.stationCallStats);
+    setNextIncidentCooldown(s.nextIncidentCooldown);
+    setLastMajorIncident(s.lastMajorIncident);
+    setActiveDecision(s.activeDecision);
     setShowDecisionModal(false);
-    setNextDecisionCooldown(
-      typeof data.nextDecisionCooldown === 'number'
-        ? data.nextDecisionCooldown
-        : rollInitialDecisionCooldown()
-    );
-    setLastDecisionId(data.lastDecisionId || null);
-    setDecisionHistory(Array.isArray(data.decisionHistory) ? data.decisionHistory : []);
-    setActiveEffects(Array.isArray(data.activeEffects) ? data.activeEffects : []);
-    setMarketListings(
-      Array.isArray(data.marketListings) && data.marketListings.length > 0
-        ? data.marketListings
-        : generateMarketListings(2026 + Math.floor((data.monthIndex || 0) / 12))
-    );
-    const hydratedFireLivery = data.livery ? { ...DEFAULT_LIVERY, ...data.livery } : DEFAULT_LIVERY;
-    const hydratedEmsLivery = data.emsLivery
-      ? { ...DEFAULT_LIVERY, ...data.emsLivery, cadGrid: hydratedFireLivery.cadGrid }
-      : hydratedFireLivery;
-    setLivery(hydratedFireLivery);
-    setEmsLivery(hydratedEmsLivery);
-    setLogs(Array.isArray(data.logs) && data.logs.length > 0 ? data.logs : ['Loaded saved Northbridge career.']);
+    setNextDecisionCooldown(s.nextDecisionCooldown);
+    setLastDecisionId(s.lastDecisionId);
+    setDecisionHistory(s.decisionHistory);
+    setActiveEffects(s.activeEffects);
+    setActiveBudgetHearing(s.activeBudgetHearing);
+    setShowBudgetHearingModal(false);
+    setBudgetHearingHistory(s.budgetHearingHistory);
+    setYearlyMetrics(s.yearlyMetrics);
+    setCareerStats(s.careerStats);
+    setUnlockedTrophies(s.unlockedTrophies);
+    setUnreadTrophyCount(0);
+    setHallOfFameLegends(s.hallOfFameLegends);
+    setMarketListings(s.marketListings);
+    setLivery(s.livery);
+    setEmsLivery(s.emsLivery);
+    setLogs(s.logs);
     setSelectedUnitId(null);
     setManagingStationId(null);
     setPurchaseRequest(null);
     setPreferredReplaceUnitId(null);
-    setLastSavedAt(data.savedAt || new Date().toISOString());
+    setLastSavedAt(s.savedAt);
   };
 
   // Auto-load saved career on initial mount
@@ -307,6 +305,7 @@ export default function App() {
     monthIndex,
     capitalFund,
     operatingFund,
+    annualCapitalBudget,
     annualOperatingBudget,
     pmLevel,
     councilApproval,
@@ -314,9 +313,10 @@ export default function App() {
     stations,
     directives,
     approvedPermits,
-    permitPitchedThisYear,
+    lastPermitYear,
     fleet,
     retiredFleet,
+    donorPartsKits,
     buildQueue,
     leases,
     grants,
@@ -329,6 +329,12 @@ export default function App() {
     lastDecisionId,
     decisionHistory,
     activeEffects,
+    activeBudgetHearing,
+    budgetHearingHistory,
+    yearlyMetrics,
+    careerStats,
+    unlockedTrophies,
+    hallOfFameLegends,
     marketListings,
     livery,
     emsLivery,
@@ -423,16 +429,18 @@ export default function App() {
     setMonthIndex(0);
     setCapitalFund(1150000);
     setOperatingFund(340000);
+    setAnnualCapitalBudget(650000);
     setAnnualOperatingBudget(420000);
     setPmLevel('standard');
-    setCouncilApproval(72);
+    setCouncilApproval(70);
     setBondPitchedThisYear(false);
     setStations(INITIAL_STATIONS);
     setDirectives(INITIAL_DIRECTIVES);
     setApprovedPermits([]);
-    setPermitPitchedThisYear(false);
+    setLastPermitYear(null);
     setFleet(INITIAL_FLEET);
     setRetiredFleet([]);
+    setDonorPartsKits({});
     setBuildQueue([]);
     setLeases([]);
     setGrants([]);
@@ -446,6 +454,16 @@ export default function App() {
     setLastDecisionId(null);
     setDecisionHistory([]);
     setActiveEffects([]);
+    setActiveBudgetHearing(null);
+    setShowBudgetHearingModal(false);
+    setBudgetHearingHistory([]);
+    setYearlyMetrics(INITIAL_YEARLY_METRICS);
+    setCareerStats(INITIAL_CAREER_STATS);
+    setUnlockedTrophies({});
+    setUnreadTrophyCount(0);
+    setHallOfFameLegends([]);
+    setDeskViewMode('desk');
+    suppressTrophyPopupsRef.current = false;
     setMarketListings(generateMarketListings(2026));
     setLivery(DEFAULT_LIVERY);
     setEmsLivery(DEFAULT_LIVERY);
@@ -474,20 +492,23 @@ export default function App() {
 
   // Scoped Helpers
   const getAuthorizedProjects = (st) =>
-    getAuthorizedProjectsForStation({ st, directives, approvedPermits, monthIndex });
+    getAuthorizedProjectsForStation({ st, directives, approvedPermits, monthIndex, fleet, stations });
 
   const getDirectiveProgressFor = (directive) =>
     getDirectiveProgress({ directive, stations, fleet });
 
+  const isDirectiveUnlockedFor = (directive) =>
+    isDirectiveUnlocked({ directive, monthIndex, fleet, stations });
+
   // OEM Standardization & Multi-Unit Checkout Computations
   const standardization = useMemo(() => computeOemStandardization(fleet), [fleet]);
-  const isSelectedFire = isFireApparatus(selectedModel.category);
-  const effectiveBuilderQty = isSelectedFire ? builderQuantity : 1;
-  const selectedBrandNorm = isSelectedFire ? normalizeFireBrand(selectedModel.brand) : null;
-  const builderLoyaltyInfo = isSelectedFire ? standardization.getBrandInfo(selectedBrandNorm) : null;
-  const isSameMonthBrandBundle = isSelectedFire && monthlyOrderedBrands.includes(selectedBrandNorm);
+  const isSelectedStandardizable = isOemStandardizable(selectedModel.category);
+  const effectiveBuilderQty = isSelectedStandardizable ? builderQuantity : 1;
+  const selectedBrandNorm = isSelectedStandardizable ? normalizeFireBrand(selectedModel.brand) : null;
+  const builderLoyaltyInfo = isSelectedStandardizable ? standardization.getBrandInfo(selectedBrandNorm) : null;
+  const isSameMonthBrandBundle = isSelectedStandardizable && monthlyOrderedBrands.includes(selectedBrandNorm);
   const builderBundleDiscountPct =
-    isSelectedFire && (effectiveBuilderQty >= 2 || isSameMonthBrandBundle) ? 5 : 0;
+    isSelectedStandardizable && (effectiveBuilderQty >= 2 || isSameMonthBrandBundle) ? 5 : 0;
   const builderBundleReason =
     effectiveBuilderQty >= 2 && isSameMonthBrandBundle
       ? `2+ unit order & same-month ${selectedBrandNorm} bundle active`
@@ -511,6 +532,7 @@ export default function App() {
         builderPump,
         builderTank,
         builderBody,
+        builderUpfit,
         quantity: effectiveBuilderQty,
         loyaltyDiscountPct: builderLoyaltyInfo?.orderDiscountPct || 0,
         bundleDiscountPct: builderBundleDiscountPct,
@@ -522,6 +544,7 @@ export default function App() {
       builderPump,
       builderTank,
       builderBody,
+      builderUpfit,
       effectiveBuilderQty,
       builderLoyaltyInfo,
       builderBundleDiscountPct,
@@ -529,458 +552,466 @@ export default function App() {
     ]
   );
 
-  // Fleet Coverage, Reserve Backfilling & ISO Calculation
+  // Fleet Coverage, Reserve Backfilling, Town Mandates & ISO Calculation
   const analytics = useMemo(
-    () => computeFleetAnalytics({ fleet, stations, currentYear, leases, activeEffects }),
-    [fleet, stations, currentYear, leases, activeEffects]
+    () => computeFleetAnalytics({ fleet, stations, currentYear, monthIndex, leases, activeEffects }),
+    [fleet, stations, currentYear, monthIndex, leases, activeEffects]
   );
 
-  // Advance Month Simulation
-  const handleAdvanceMonth = () => {
+  // Sync peak career metrics (Best ISO Class, Peak Approval, Peak Fleet Size)
+  useEffect(() => {
+    if (!saveHydrated) return;
+    setCareerStats((prev) => {
+      const curIso = analytics.isoClass || 6;
+      const isoImproved = curIso < (prev.bestIsoClass || 6);
+      const approvalImproved = councilApproval > (prev.peakApproval || 70);
+      const fleetImproved = fleet.length > (prev.peakFleetSize || 8);
+      if (!isoImproved && !approvalImproved && !fleetImproved) return prev;
+      return {
+        ...prev,
+        bestIsoClass: isoImproved ? curIso : prev.bestIsoClass,
+        bestIsoDate: isoImproved ? `${currentMonthName} ${currentYear}` : prev.bestIsoDate,
+        peakApproval: Math.max(prev.peakApproval || 70, councilApproval),
+        peakFleetSize: Math.max(prev.peakFleetSize || 8, fleet.length)
+      };
+    });
+  }, [saveHydrated, analytics.isoClass, councilApproval, fleet.length, currentMonthName, currentYear]);
+
+  // Live Department Trophy Evaluation (+1% Council Approval celebration bonus per newly earned plaque)
+  useEffect(() => {
+    if (!saveHydrated) return;
+    const { nextUnlocked, newlyUnlocked } = evaluateTrophies({
+      unlockedTrophies,
+      monthLabel: `${currentMonthName} ${currentYear}`,
+      careerStats,
+      fleet,
+      stations,
+      analytics,
+      standardization
+    });
+    if (newlyUnlocked.length > 0) {
+      setUnlockedTrophies(nextUnlocked);
+      if (!suppressTrophyPopupsRef.current) {
+        setCouncilApproval((a) => Math.min(100, a + newlyUnlocked.length));
+        setUnreadTrophyCount((c) => c + newlyUnlocked.length);
+        newlyUnlocked.forEach((t) => {
+          setLogs((prev) =>
+            [
+              `${currentMonthName} ${currentYear}: TROPHY UNLOCKED — ${t.title} (${t.tier.toUpperCase()})! +1% Council Approval.`,
+              ...prev
+            ].slice(0, 40)
+          );
+        });
+        if (newlyUnlocked.length === 1) {
+          notify(`Trophy Unlocked: ${newlyUnlocked[0].title}! (+1% Approval)`, 'success');
+        } else {
+          notify(
+            `${newlyUnlocked.length} Trophies Unlocked (${newlyUnlocked.map((t) => t.title).join(', ')})! (+${newlyUnlocked.length}% Approval)`,
+            'success'
+          );
+        }
+      }
+    }
+    if (suppressTrophyPopupsRef.current) {
+      suppressTrophyPopupsRef.current = false;
+    }
+  }, [
+    saveHydrated,
+    unlockedTrophies,
+    careerStats,
+    fleet,
+    stations,
+    analytics,
+    standardization,
+    currentMonthName,
+    currentYear
+  ]);
+
+  // Clear unread trophy badge once user opens Career & Trophy Room
+  useEffect(() => {
+    if (activeTab === 'desk' && deskViewMode === 'career' && unreadTrophyCount > 0) {
+      setUnreadTrophyCount(0);
+    }
+  }, [activeTab, deskViewMode, unreadTrophyCount]);
+
+  // Advance Month & Fast-Forward Simulation
+  const runSimulationSteps = (maxMonths = 1) => {
+    if (activeBudgetHearing) {
+      setShowBudgetHearingModal(true);
+      notify(`Complete the FY ${activeBudgetHearing.fiscalYear} Town Council Budget Hearing before advancing!`, 'error');
+      return;
+    }
     if (activeDecision) {
       setShowDecisionModal(true);
       notify(`Resolve "${activeDecision.title}" on the Chief's Desk before advancing!`, 'error');
       return;
     }
 
-    const res = advanceMonthSimulation({
-      monthIndex,
-      capitalFund,
-      operatingFund,
-      annualCapitalBudget,
-      annualOperatingBudget,
-      pmLevel,
-      councilApproval,
-      stations,
-      directives,
-      fleet,
-      buildQueue,
-      leases,
-      grants,
-      coverageGapsCount: analytics.coverageGaps.length,
-      nextIncidentCooldown,
-      activeEffects,
-      nextDecisionCooldown,
-      lastDecisionId
-    });
+    let curMonthIdx = monthIndex;
+    let curCap = capitalFund;
+    let curOp = operatingFund;
+    let curApproval = councilApproval;
+    let curStations = stations;
+    let curFleet = fleet;
+    let curDonorKits = donorPartsKits;
+    let curNewlyRetired = [];
+    let curQueue = buildQueue;
+    let curLeases = leases;
+    let curGrants = grants;
+    let curCallStats = stationCallStats;
+    let curIncCooldown = nextIncidentCooldown;
+    let curEffects = activeEffects;
+    let curDecCooldown = nextDecisionCooldown;
+    let curYearlyMetrics = yearlyMetrics;
+    let curCareerStats = careerStats;
+    let curMarket = null;
+    let resetFlags = false;
+    let latestMajorIncident = null;
+    let triggeredDecision = null;
+    let createdHearing = null;
+    let lastMonthLabel = `${currentMonthName} ${currentYear}`;
+    let lastStopReasons = [];
+    const collectedLogs = [];
+    let monthsStepped = 0;
 
-    if (res.resetAnnualFlags) {
+    for (let step = 0; step < maxMonths; step++) {
+      const stepYear = 2026 + Math.floor(curMonthIdx / 12);
+      const stepAnalytics = computeFleetAnalytics({
+        fleet: curFleet,
+        stations: curStations,
+        currentYear: stepYear,
+        monthIndex: curMonthIdx,
+        leases: curLeases,
+        activeEffects: curEffects
+      });
+
+      const res = advanceMonthSimulation({
+        monthIndex: curMonthIdx,
+        capitalFund: curCap,
+        operatingFund: curOp,
+        annualCapitalBudget,
+        annualOperatingBudget,
+        pmLevel,
+        councilApproval: curApproval,
+        stations: curStations,
+        directives,
+        fleet: curFleet,
+        buildQueue: curQueue,
+        leases: curLeases,
+        grants: curGrants,
+        coverageGapsCount: stepAnalytics.coverageGaps.length,
+        isoClass: stepAnalytics.isoClass,
+        nextIncidentCooldown: curIncCooldown,
+        activeEffects: curEffects,
+        nextDecisionCooldown: curDecCooldown,
+        lastDecisionId,
+        yearlyMetrics: curYearlyMetrics,
+        donorPartsKits: curDonorKits,
+        careerStats: curCareerStats
+      });
+
+      monthsStepped += 1;
+      curMonthIdx = res.nextMonthIdx;
+      lastMonthLabel = res.nextMonthLabel;
+      curCap = res.nextCap;
+      curOp = res.nextOp;
+      curApproval = res.nextApproval;
+      curStations = res.updatedStations;
+      curFleet = res.finalFleet;
+      if (res.updatedDonorPartsKits) curDonorKits = res.updatedDonorPartsKits;
+      if (Array.isArray(res.newlyRetired) && res.newlyRetired.length > 0) {
+        curNewlyRetired = [...res.newlyRetired, ...curNewlyRetired];
+      }
+      curQueue = res.remainingQueue;
+      curLeases = res.updatedLeases;
+      curGrants = res.updatedGrants;
+      curCallStats = res.nextStationCallStats;
+      curIncCooldown = res.updatedIncidentCooldown;
+      curEffects = res.updatedEffects;
+      curDecCooldown = res.updatedDecisionCooldown;
+      curYearlyMetrics = res.nextYearlyMetrics;
+      if (res.nextCareerStats) curCareerStats = res.nextCareerStats;
+      if (res.resetAnnualFlags) resetFlags = true;
+      if (res.refreshedMarket) curMarket = res.refreshedMarket;
+      if (res.majorIncidentReport) latestMajorIncident = res.majorIncidentReport;
+      if (res.triggeredDecision) triggeredDecision = res.triggeredDecision;
+
+      if (res.newEvents.length > 0) {
+        collectedLogs.unshift(...res.newEvents.map((e) => `${res.nextMonthLabel}: ${e}`));
+      }
+
+      if (res.triggerBudgetHearing) {
+        const postAnalytics = computeFleetAnalytics({
+          fleet: curFleet,
+          stations: curStations,
+          currentYear: res.nextYear,
+          monthIndex: res.nextMonthIdx,
+          leases: curLeases,
+          activeEffects: curEffects
+        });
+        createdHearing = generateBudgetHearing({
+          fiscalYear: res.nextYear,
+          fleet: curFleet,
+          buildQueue: curQueue,
+          leases: curLeases,
+          operatingFund: curOp,
+          capitalFund: curCap,
+          annualCapitalBudget,
+          annualOperatingBudget,
+          pmLevel,
+          councilApproval: curApproval,
+          analytics: postAnalytics,
+          yearlyMetrics: curYearlyMetrics
+        });
+        lastStopReasons = res.stopReasons;
+        break;
+      }
+
+      if (res.triggeredDecision || (Array.isArray(res.stopReasons) && res.stopReasons.length > 0)) {
+        lastStopReasons = res.stopReasons || [];
+        break;
+      }
+    }
+
+    if (resetFlags) {
       setBondPitchedThisYear(false);
-      setPermitPitchedThisYear(false);
     }
-    if (res.refreshedMarket) {
-      setMarketListings(res.refreshedMarket);
+    if (curMarket) {
+      setMarketListings(curMarket);
     }
 
-    setMonthIndex(res.nextMonthIdx);
-    setCapitalFund(res.nextCap);
-    setOperatingFund(res.nextOp);
-    setCouncilApproval(res.nextApproval);
-    setStations(res.updatedStations);
-    setFleet(res.finalFleet);
-    if (Array.isArray(res.newlyRetired) && res.newlyRetired.length > 0) {
-      setRetiredFleet((prev) => [...res.newlyRetired, ...prev]);
+    setMonthIndex(curMonthIdx);
+    setCapitalFund(curCap);
+    setOperatingFund(curOp);
+    setCouncilApproval(curApproval);
+    setStations(curStations);
+    setFleet(curFleet);
+    setDonorPartsKits(curDonorKits);
+    if (curNewlyRetired.length > 0) {
+      setRetiredFleet((prev) => [...curNewlyRetired, ...prev]);
     }
-    setBuildQueue(res.remainingQueue);
-    setLeases(res.updatedLeases);
-    setGrants(res.updatedGrants);
+    setBuildQueue(curQueue);
+    setLeases(curLeases);
+    setGrants(curGrants);
     setMonthlyOrderedBrands([]);
-    setStationCallStats(res.nextStationCallStats);
-    setNextIncidentCooldown(res.updatedIncidentCooldown);
-    setLastMajorIncident(res.majorIncidentReport);
-    setActiveEffects(res.updatedEffects);
-    setNextDecisionCooldown(res.updatedDecisionCooldown);
+    setStationCallStats(curCallStats);
+    setNextIncidentCooldown(curIncCooldown);
+    setLastMajorIncident(latestMajorIncident);
+    setActiveEffects(curEffects);
+    setNextDecisionCooldown(curDecCooldown);
+    setYearlyMetrics(curYearlyMetrics);
+    setCareerStats(curCareerStats);
 
-    if (res.triggeredDecision) {
-      setActiveDecision(res.triggeredDecision);
+    if (createdHearing) {
+      setActiveBudgetHearing(createdHearing);
+      setShowBudgetHearingModal(true);
+    } else if (triggeredDecision) {
+      setActiveDecision(triggeredDecision);
       setShowDecisionModal(true);
     }
 
-    if (res.newEvents.length > 0) {
-      setLogs((prev) => [
-        ...res.newEvents.map((e) => `${res.nextMonthLabel}: ${e}`),
-        ...prev
-      ].slice(0, 40));
+    if (collectedLogs.length > 0) {
+      setLogs((prev) => [...collectedLogs, ...prev].slice(0, 40));
+    }
+
+    if (maxMonths > 1) {
+      if (lastStopReasons.length > 0) {
+        notify(
+          `Skipped ${monthsStepped}m to ${lastMonthLabel} — Stopped: ${lastStopReasons[0]}`,
+          lastStopReasons[0].includes('Breakdown') ||
+            lastStopReasons[0].includes('Catastrophic') ||
+            lastStopReasons[0].includes('Deficit')
+            ? 'error'
+            : 'success'
+        );
+      } else {
+        notify(`Fast-forwarded ${monthsStepped} quiet months to ${lastMonthLabel}.`, 'info');
+      }
+    } else if (collectedLogs.length > 0) {
+      const topEvent = collectedLogs[0].replace(/^[^:]+:\s*/, '');
       notify(
-        res.newEvents[0],
-        res.newEvents[0].includes('CRITICAL') ||
-          res.newEvents[0].includes('BREAKDOWN') ||
-          res.newEvents[0].includes('Shortfall')
+        topEvent,
+        topEvent.includes('CRITICAL') || topEvent.includes('BREAKDOWN') || topEvent.includes('Shortfall')
           ? 'error'
           : 'success'
       );
     }
   };
 
+  const handleAdvanceMonth = () => runSimulationSteps(1);
+  const handleFastForward = () => runSimulationSteps(6);
+
+  // Annual Town Council Budget Hearing Handlers
+  const handleUpdateBudgetHearing = (patch) => {
+    setActiveBudgetHearing((prev) => (prev ? { ...prev, ...patch } : prev));
+  };
+
+  const handleAnswerBudgetQuestion = (option) => {
+    setActiveBudgetHearing((prev) => {
+      if (!prev || prev.phase !== 'qa') return prev;
+      const qIdx = prev.questionIndex;
+      if (prev.qaLog[qIdx]) return prev;
+      const nextStances = { ...prev.stances };
+      Object.entries(option.shifts || {}).forEach(([cid, delta]) => {
+        nextStances[cid] = clampStance((nextStances[cid] ?? 0) + delta);
+      });
+      const nextQaLog = [...prev.qaLog];
+      nextQaLog[qIdx] = {
+        questionId: prev.questions[qIdx]?.id,
+        optionId: option.id,
+        optionLabel: option.label,
+        shifts: option.shifts || {},
+        reaction: option.reaction
+      };
+      return {
+        ...prev,
+        stances: nextStances,
+        qaLog: nextQaLog
+      };
+    });
+  };
+
+  const handleNextBudgetQuestion = () => {
+    setActiveBudgetHearing((prev) => {
+      if (!prev || prev.phase !== 'qa') return prev;
+      if (prev.questionIndex + 1 < prev.questions.length) {
+        return { ...prev, questionIndex: prev.questionIndex + 1 };
+      }
+      return { ...prev, phase: 'proposal' };
+    });
+  };
+
+  const handleCallBudgetVote = () => {
+    setActiveBudgetHearing((prev) => {
+      if (!prev || prev.phase !== 'proposal') return prev;
+      const result = resolveBudgetVote({
+        stances: prev.stances,
+        tierId: prev.selectedTierId,
+        splitId: prev.selectedSplitId,
+        annualCapitalBudget,
+        annualOperatingBudget
+      });
+      return {
+        ...prev,
+        phase: 'result',
+        voteResult: result
+      };
+    });
+  };
+
+  const handleFinalizeBudgetHearing = () => {
+    if (!activeBudgetHearing?.voteResult) return;
+    const h = activeBudgetHearing;
+    const res = h.voteResult;
+
+    const leaseDue = leases.reduce((s, l) => s + (l.annualPayment || 0), 0);
+    setCapitalFund((c) => c + res.capitalAward - leaseDue);
+    setOperatingFund((o) => o + res.operatingAward);
+    if (res.permanentCapRaise > 0) {
+      setAnnualCapitalBudget((b) => b + res.permanentCapRaise);
+    }
+    if (leases.length > 0) {
+      setLeases((prev) =>
+        prev.map((l) => ({ ...l, yearsLeft: l.yearsLeft - 1 })).filter((l) => l.yearsLeft > 0)
+      );
+    }
+    setCouncilApproval((a) => Math.max(15, Math.min(100, a + res.approvalDelta)));
+
+    setBudgetHearingHistory((prev) =>
+      [
+        {
+          id: h.id,
+          fiscalYear: h.fiscalYear,
+          yesCount: res.yesCount,
+          noCount: res.noCount,
+          outcome: res.outcome,
+          tierLabel: res.tierLabel,
+          splitLabel: res.splitLabel,
+          capitalAward: res.capitalAward,
+          operatingAward: res.operatingAward,
+          permanentCapRaise: res.permanentCapRaise,
+          unanimousBonusCapital: res.unanimousBonusCapital,
+          approvalDelta: res.approvalDelta,
+          summary: res.summary
+        },
+        ...prev
+      ].slice(0, 25)
+    );
+
+    setYearlyMetrics({
+      ...INITIAL_YEARLY_METRICS,
+      startingIsoClass: analytics.isoClass
+    });
+    setCareerStats((prev) => {
+      const nextPassStreak = res.passed ? (prev.budgetPassStreak || 0) + 1 : 0;
+      return {
+        ...prev,
+        budgetHearingsTotal: (prev.budgetHearingsTotal || 0) + 1,
+        budgetHearingsPassed: (prev.budgetHearingsPassed || 0) + (res.passed ? 1 : 0),
+        budgetHearingsUnanimous: (prev.budgetHearingsUnanimous || 0) + (res.yesCount === 5 ? 1 : 0),
+        budgetPassStreak: nextPassStreak,
+        bestBudgetPassStreak: Math.max(prev.bestBudgetPassStreak || 0, nextPassStreak)
+      };
+    });
+
+    const leaseLog = leaseDue > 0 ? ` Paid ${fmtMoney(leaseDue)} in annual leases.` : '';
+    addLog(
+      `FY ${h.fiscalYear} BUDGET HEARING (${res.yesCount}–${res.noCount}): +${fmtShortMoney(res.capitalAward)} Cap, +${fmtShortMoney(res.operatingAward)} Op${
+        res.permanentCapRaise > 0 ? `, +${fmtShortMoney(res.permanentCapRaise)}/yr base` : ''
+      }.${leaseLog}`
+    );
+    notify(res.summary, res.passed ? 'success' : 'error');
+
+    setActiveBudgetHearing(null);
+    setShowBudgetHearingModal(false);
+  };
+
   // Resolve Chief's Desk Interactive Decision
   const handleResolveDecision = (optionId, meta = {}) => {
     if (!activeDecision) return;
     const dec = activeDecision;
-    const opt = dec.options.find((o) => o.id === optionId);
-    if (!opt) return;
-
-    if (opt.costFund === 'operating' && operatingFund < opt.costAmount) {
-      notify(`Insufficient Operating Fund! Need ${fmtMoney(opt.costAmount)}.`, 'error');
+    const res = resolveChiefDecisionOutcome({
+      decision: dec,
+      optionId,
+      meta,
+      fleet,
+      stations,
+      capitalFund,
+      operatingFund,
+      councilApproval,
+      avgFrontlineCond: analytics.avgCond,
+      currentMonthName,
+      currentYear,
+      monthIndex
+    });
+    if (res.error) {
+      notify(res.error, 'error');
       return;
     }
-    if (opt.costFund === 'capital' && capitalFund < opt.costAmount) {
-      notify(`Insufficient Capital Fund! Need ${fmtMoney(opt.costAmount)}.`, 'error');
-      return;
+
+    if (res.capDelta) setCapitalFund((c) => c + res.capDelta);
+    if (res.opDelta) setOperatingFund((o) => o + res.opDelta);
+    if (res.nextApproval !== councilApproval) setCouncilApproval(res.nextApproval);
+    if (res.nextFleet) setFleet(res.nextFleet);
+    if (res.newRetiredRecord) setRetiredFleet((prev) => [res.newRetiredRecord, ...prev]);
+    if (res.removedUnitId) {
+      if (selectedUnitId === res.removedUnitId) setSelectedUnitId(null);
+      setActiveEffects((prev) => prev.filter((e) => !(e.type === 'recall-risk' && e.unitId === res.removedUnitId)));
+      setBuildQueue((prev) =>
+        prev.map((ord) =>
+          ord.replacesUnitId === res.removedUnitId
+            ? { ...ord, replacesUnitId: null, replacesCallsign: null, replaceDisposition: null }
+            : ord
+        )
+      );
     }
-
-    let outcomeSummary = 'No impact.';
-    let tone = 'success';
-
-    switch (dec.id) {
-      case 'mutual-aid-loan': {
-        if (optionId === 'loan') {
-          const reserve =
-            fleet.find((u) => u.id === meta.selectedReserveId && u.status === 'Active' && u.role === 'Reserve') ||
-            fleet.find((u) => u.status === 'Active' && u.role === 'Reserve');
-          if (!reserve) {
-            notify('No Active Reserve unit available to loan.', 'error');
-            return;
-          }
-          setFleet((prev) =>
-            prev.map((u) =>
-              u.id === reserve.id
-                ? { ...u, status: 'On Loan', loanMonths: 3, loanedTo: dec.townName }
-                : u
-            )
-          );
-          setOperatingFund((o) => o + 45000);
-          setCouncilApproval((a) => Math.min(100, a + 4));
-          outcomeSummary = `Loaned ${reserve.callsign} to ${dec.townName} (3m) • +$45k Op, +4% Approval`;
-        } else {
-          outcomeSummary = 'Declined loan; kept reserve at home.';
-        }
-        break;
-      }
-
-      case 'direct-cash-buyout': {
-        if (optionId === 'sell') {
-          const target = fleet.find((u) => u.id === dec.targetUnitId);
-          if (!target) {
-            notify('Target apparatus is no longer in the fleet.', 'error');
-            return;
-          }
-          setFleet((prev) => prev.filter((u) => u.id !== target.id));
-          setRetiredFleet((prev) => [
-            {
-              id: target.id,
-              callsign: target.callsign,
-              year: target.year,
-              brand: target.brand,
-              model: target.model,
-              category: target.category,
-              disposition: 'Direct Buyout',
-              retiredDate: `${currentMonthName} ${currentYear}`,
-              retiredMonthIndex: monthIndex,
-              finalMileage: target.mileage || 0,
-              finalRuns: estimateUnitRunsFallback(target, currentYear),
-              finalCondition: Math.round(target.condition || 0),
-              refurbished: Boolean(target.refurbished),
-              proceeds: dec.offerAmount,
-              buyerOrReason: dec.townName || 'Regional Department'
-            },
-            ...prev
-          ]);
-          if (selectedUnitId === target.id) setSelectedUnitId(null);
-          setCapitalFund((c) => c + dec.offerAmount);
-          outcomeSummary = `Sold ${target.callsign} to ${dec.townName} for +${fmtMoney(dec.offerAmount)} Capital`;
-        } else {
-          outcomeSummary = `Kept ${dec.targetCallsign} in Northbridge service.`;
-        }
-        break;
-      }
-
-      case 'bulk-equipment-coop': {
-        if (optionId === 'join') {
-          setOperatingFund((o) => o - 28000);
-          setCouncilApproval((a) => Math.min(100, a + 4));
-          setActiveEffects((prev) => [
-            ...prev,
-            {
-              id: `eff-coop-${Date.now()}`,
-              type: 'coop-iso',
-              label: `Regional Equipment Co-Op (+3 ISO)`,
-              detail: `Joint hose, TIC & SCBA purchase with ${dec.townName}.`,
-              monthsLeft: 12,
-              isoBonus: 3
-            }
-          ]);
-          outcomeSummary = `-$28k Op • +4% Approval • +3 ISO Bonus (12m)`;
-        } else {
-          outcomeSummary = 'Passed on regional equipment co-op.';
-        }
-        break;
-      }
-
-      case 'joint-training-drill': {
-        if (optionId === 'cohost') {
-          setOperatingFund((o) => o - 12000);
-          setCouncilApproval((a) => Math.min(100, a + 5));
-          const idSet = new Set(dec.drillUnitIds || []);
-          setFleet((prev) =>
-            prev.map((u) =>
-              idSet.has(u.id) ? { ...u, condition: Math.max(15, +(u.condition - 1).toFixed(1)) } : u
-            )
-          );
-          outcomeSummary = `-$12k Op • -1% Cond on ${(dec.drillCallsigns || []).join(' & ')} • +5% Approval`;
-        } else {
-          outcomeSummary = 'Declined joint training drill.';
-        }
-        break;
-      }
-
-      case 'oem-supply-crunch': {
-        if (optionId === 'retainer') {
-          setCapitalFund((c) => c - 35000);
-          setActiveEffects((prev) => [
-            ...prev,
-            {
-              id: `eff-retainer-${Date.now()}`,
-              type: 'supply-retainer',
-              label: 'OEM Dealer Price-Lock Retainer',
-              detail: 'Locked in pre-tariff pricing & factory lead times.',
-              monthsLeft: 6
-            }
-          ]);
-          outcomeSummary = `-$35k Capital • Protected from Supply Crunch (6m)`;
-        } else {
-          setActiveEffects((prev) => [
-            ...prev,
-            {
-              id: `eff-crunch-${Date.now()}`,
-              type: 'supply-crunch',
-              label: 'OEM Supply Chain Crunch (+8% Price / +4m Build)',
-              detail: 'Affects new custom OEM orders only; Used/Demo market unaffected.',
-              monthsLeft: 6
-            }
-          ]);
-          outcomeSummary = 'Supply Crunch active (+8% price / +4m lead time for 6m)';
-          tone = 'error';
-        }
-        break;
-      }
-
-      case 'cancelled-neighbor-order': {
-        if (optionId === 'accept') {
-          const model = APPARATUS_MODELS.find((m) => m.id === dec.demoModelId) || APPARATUS_MODELS[0];
-          const demoListing = buildCancelledDemoListing(dec.demoTown, model, currentYear);
-          setMarketListings((prev) => [demoListing, ...prev]);
-          outcomeSummary = `Added 10%-off ${model.brand} ${model.model} (${fmtShortMoney(demoListing.price)}) to Used & Demo Market`;
-        } else {
-          outcomeSummary = 'Passed on dealer cancelled-order allocation.';
-        }
-        break;
-      }
-
-      case 'oem-safety-recall': {
-        if (optionId === 'pull') {
-          setFleet((prev) =>
-            prev.map((u) =>
-              u.id === dec.targetUnitId
-                ? {
-                    ...u,
-                    status: 'In Shop',
-                    repairMonths: 1,
-                    breakdownTitle: 'OEM Safety Recall Retrofit'
-                  }
-                : u
-            )
-          );
-          setCouncilApproval((a) => Math.min(100, a + 2));
-          outcomeSummary = `${dec.targetCallsign} pulled for 1m free retrofit • +2% Approval`;
-        } else {
-          setActiveEffects((prev) => [
-            ...prev,
-            {
-              id: `eff-recall-${Date.now()}`,
-              type: 'recall-risk',
-              unitId: dec.targetUnitId,
-              callsign: dec.targetCallsign,
-              label: `Deferred Recall: ${dec.targetCallsign}`,
-              detail: 'Elevated breakdown probability (2.3x) until retrofit expires.',
-              monthsLeft: 6,
-              breakMult: 2.3
-            }
-          ]);
-          outcomeSummary = `Deferred recall on ${dec.targetCallsign} — elevated breakdown risk (6m)`;
-          tone = 'error';
-        }
-        break;
-      }
-
-      case 'upfitter-refurb-slot': {
-        if (optionId === 'refurb') {
-          const target = fleet.find((u) => u.id === dec.targetUnitId);
-          if (!target) {
-            notify('Target apparatus is no longer available.', 'error');
-            return;
-          }
-          const targetYear = Math.max(target.year, Math.min(currentYear - 1, target.year + 7));
-          setCapitalFund((c) => c - dec.discountedCost);
-          setFleet((prev) =>
-            prev.map((u) =>
-              u.id === target.id
-                ? {
-                    ...u,
-                    status: 'In Shop',
-                    repairMonths: 5,
-                    breakdownTitle: 'Discounted OEM Refurbishment (25% Off)',
-                    pendingShopOutcome: { type: 'refurb', targetCond: 94, targetYear }
-                  }
-                : u
-            )
-          );
-          outcomeSummary = `${target.callsign} sent for 25%-off Refurb (-${fmtMoney(dec.discountedCost)} Cap, 5m)`;
-        } else {
-          outcomeSummary = `Passed on discounted refurb slot for ${dec.targetCallsign}.`;
-        }
-        break;
-      }
-
-      case 'budget-squeeze': {
-        if (optionId === 'cooperate') {
-          setOperatingFund((o) => o - 35000);
-          setCouncilApproval((a) => Math.min(100, a + 6));
-          outcomeSummary = '-$35k Operating • +6% Council Approval';
-        } else {
-          setCouncilApproval((a) => Math.max(15, a - 5));
-          outcomeSummary = 'Kept $35k Operating • -5% Council Approval';
-          tone = 'error';
-        }
-        break;
-      }
-
-      case 'union-grievance': {
-        if (optionId === 'fund') {
-          setOperatingFund((o) => o - 18000);
-          setCouncilApproval((a) => Math.min(100, a + 4));
-          setFleet((prev) =>
-            prev.map((u) =>
-              u.id === dec.targetUnitId
-                ? { ...u, condition: Math.min(100, Math.round(u.condition + 8)) }
-                : u
-            )
-          );
-          outcomeSummary = `-$18k Op • +8% Cond on ${dec.targetCallsign} • +4% Approval`;
-        } else {
-          setCouncilApproval((a) => Math.max(15, a - 4));
-          outcomeSummary = `Deferred ${dec.targetCallsign} cab upgrades • -4% Approval`;
-          tone = 'error';
-        }
-        break;
-      }
-
-      case 'community-open-house': {
-        if (optionId === 'host') {
-          setOperatingFund((o) => o - 8000);
-          setCouncilApproval((a) => Math.min(100, a + 4));
-          outcomeSummary = '-$8k Operating • +4% Council Approval';
-        } else {
-          setCouncilApproval((a) => Math.max(15, a - 2));
-          outcomeSummary = 'Declined Open House • -2% Council Approval';
-          tone = 'error';
-        }
-        break;
-      }
-
-      case 'fire-marshal-audit': {
-        if (optionId === 'expedite') {
-          setOperatingFund((o) => o - 15000);
-          setCouncilApproval((a) => Math.min(100, a + 4));
-          outcomeSummary = '-$15k Operating • Clean Audit Pass (+4% Approval)';
-        } else if (analytics.avgCond >= 65) {
-          setCouncilApproval((a) => Math.min(100, a + 5));
-          outcomeSummary = `Passed Audit on Fleet Merit (${analytics.avgCond}% avg) • +5% Approval`;
-        } else {
-          setOperatingFund((o) => o - 10000);
-          setCouncilApproval((a) => Math.max(15, a - 6));
-          outcomeSummary = `Audit Citation (${analytics.avgCond}% avg < 65%) • -6% Approval, -$10k Op`;
-          tone = 'error';
-        }
-        break;
-      }
-
-      case 'noreaster-alert': {
-        if (optionId === 'winterize') {
-          setOperatingFund((o) => o - 20000);
-          setCouncilApproval((a) => Math.min(100, a + 2));
-          outcomeSummary = '-$20k Operating • Fleet Protected • +2% Approval';
-        } else {
-          const frontlineActive = fleet.filter((u) => u.status === 'Active' && u.role === 'Frontline');
-          if (Math.random() < 0.65 && frontlineActive.length > 0) {
-            const hitCount = Math.min(frontlineActive.length, Math.random() < 0.5 ? 1 : 2);
-            const shuffled = [...frontlineActive].sort(() => Math.random() - 0.5);
-            const victims = shuffled.slice(0, hitCount);
-            let stormRepairTotal = 0;
-            const victimMap = {};
-            victims.forEach((v) => {
-              const months = Math.random() < 0.55 ? 1 : 2;
-              const cost = (6 + Math.floor(Math.random() * 7)) * 1000;
-              stormRepairTotal += cost;
-              victimMap[v.id] = { months, cost };
-            });
-            setOperatingFund((o) => o - stormRepairTotal);
-            setFleet((prev) =>
-              prev.map((u) =>
-                victimMap[u.id]
-                  ? {
-                      ...u,
-                      status: 'In Shop',
-                      repairMonths: victimMap[u.id].months,
-                      breakdownTitle: "Nor'easter Storm Damage & Freeze Failure",
-                      condition: Math.max(15, Math.round(u.condition - 4))
-                    }
-                  : u
-              )
-            );
-            outcomeSummary = `Storm Breakdown! ${victims.map((v) => v.callsign).join(' & ')} In Shop (-${fmtMoney(stormRepairTotal)} Op)`;
-            tone = 'error';
-          } else {
-            outcomeSummary = 'Northbridge weathered the Nor’easter cleanly with zero breakdowns!';
-          }
-        }
-        break;
-      }
-
-      case 'shop-overtime-push': {
-        if (optionId === 'overtime') {
-          setOperatingFund((o) => o - 10000);
-          setFleet((prev) =>
-            prev.map((u) =>
-              u.id === dec.targetUnitId && u.status === 'In Shop'
-                ? { ...u, repairMonths: Math.max(1, (u.repairMonths || 2) - 1) }
-                : u
-            )
-          );
-          outcomeSummary = `-$10k Op • Shaved 1m off ${dec.targetCallsign}'s shop repair`;
-        } else {
-          outcomeSummary = 'Kept standard shop schedule.';
-        }
-        break;
-      }
-
-      case 'insurer-safety-rebate': {
-        if (optionId === 'full-rebate') {
-          if (!dec.qualifiesFull) {
-            notify('Requires Premium PM or ≥ 72% average frontline condition.', 'error');
-            return;
-          }
-          setOperatingFund((o) => o + 40000);
-          setCouncilApproval((a) => Math.min(100, a + 3));
-          outcomeSummary = '+$40k Operating Rebate • +3% Council Approval';
-        } else {
-          setOperatingFund((o) => o + 12000);
-          outcomeSummary = '+$12k Operating (Standard Safety Review Rebate)';
-        }
-        break;
-      }
-
-      default:
-        break;
+    if (res.addedEffect) setActiveEffects((prev) => [...prev, res.addedEffect]);
+    if (res.addedMarketListing) setMarketListings((prev) => [res.addedMarketListing, ...prev]);
+    if (res.mutualAidDelta) {
+      setCareerStats((prev) => ({
+        ...prev,
+        mutualAidActionsCompleted: (prev.mutualAidActionsCompleted || 0) + res.mutualAidDelta
+      }));
     }
 
     setDecisionHistory((prev) =>
@@ -991,8 +1022,8 @@ export default function App() {
           monthLabel: dec.monthLabel || `${currentMonthName} ${currentYear}`,
           title: dec.title,
           townName: dec.townName || null,
-          choiceLabel: opt.label,
-          outcome: outcomeSummary
+          choiceLabel: res.choiceLabel,
+          outcome: res.outcomeSummary
         },
         ...prev
       ].slice(0, 40)
@@ -1001,8 +1032,8 @@ export default function App() {
     setActiveDecision(null);
     setShowDecisionModal(false);
 
-    addLog(`CHIEF DECISION — ${dec.title}: ${opt.label} (${outcomeSummary}).`);
-    notify(`${dec.title}: ${outcomeSummary}`, tone);
+    addLog(`CHIEF DECISION — ${dec.title}: ${res.choiceLabel} (${res.outcomeSummary}).`);
+    notify(`${dec.title}: ${res.outcomeSummary}`, res.tone);
   };
 
   // Procurement & Fleet Purchase / Replacement Actions
@@ -1016,6 +1047,9 @@ export default function App() {
       selectedModel,
       builderQuote,
       builderPayment,
+      builderUpfit,
+      builderTank,
+      builderPump,
       quantity: effectiveBuilderQty,
       preferredReplaceUnitId
     });
@@ -1058,6 +1092,10 @@ export default function App() {
       }
 
       setCapitalFund((c) => c - upfront);
+      setCareerStats((prev) => ({
+        ...prev,
+        totalCapitalSpent: (prev.totalCapitalSpent || 0) + (quote.totalCost || upfront)
+      }));
 
       const nowTs = Date.now();
       const newOrders = assignments.map((slot, idx) => {
@@ -1077,9 +1115,24 @@ export default function App() {
           monthsRemaining: quote.totalBuildMonths,
           totalCost: quote.perUnitFinalCost,
           paymentType: payment === 'lease' ? '7-Yr Lease' : 'Outright Capital',
-          pumpGpm: model.category === 'ambulance' || isHeavyRescue(model.category) ? undefined : builderPump,
-          tankGal: isEngine(model.category) ? builderTank : undefined,
+          pumpGpm:
+            model.category === 'ambulance' ||
+            isHeavyRescue(model.category) ||
+            isHazMat(model.category) ||
+            isCommandSuv(model.category)
+              ? undefined
+              : isBrush(model.category)
+              ? model.defaultPump
+              : builderPump,
+          tankGal:
+            isEngine(model.category) || isBrush(model.category) || isTanker(model.category)
+              ? builderTank
+              : undefined,
           aerialHeight: model.aerialHeight,
+          upfitOption:
+            isBrush(model.category) || isHazMat(model.category) || isCommandSuv(model.category)
+              ? purchaseRequest.builderUpfit || 'standard'
+              : 'standard',
           cabStyle: quote.cabLabel,
           bodyMaterial: quote.bodyLabel,
           durability: quote.durability,
@@ -1111,7 +1164,7 @@ export default function App() {
 
       setBuildQueue((q) => [...q, ...newOrders]);
 
-      if (isFireApparatus(model.category)) {
+      if (isOemStandardizable(model.category)) {
         const brandNorm = normalizeFireBrand(model.brand);
         if (brandNorm) {
           setMonthlyOrderedBrands((prev) => (prev.includes(brandNorm) ? prev : [...prev, brandNorm]));
@@ -1192,6 +1245,11 @@ export default function App() {
 
     if (!isImmediate) {
       setCapitalFund((c) => c - listing.price);
+      setCareerStats((prev) => ({
+        ...prev,
+        unitsPurchasedUsed: (prev.unitsPurchasedUsed || 0) + 1,
+        totalCapitalSpent: (prev.totalCapitalSpent || 0) + (listing.price || 0)
+      }));
       setBuildQueue((q) => [
         ...q,
         {
@@ -1212,6 +1270,7 @@ export default function App() {
           pumpGpm: listing.pumpGpm,
           tankGal: listing.tankGal,
           aerialHeight: listing.aerialHeight,
+          upfitOption: listing.upfitOption || 'standard',
           cabStyle: listing.cabStyle,
           bodyMaterial: listing.bodyMaterial,
           durability: listing.durability,
@@ -1258,6 +1317,7 @@ export default function App() {
       pumpGpm: listing.pumpGpm,
       tankGal: listing.tankGal,
       aerialHeight: listing.aerialHeight,
+      upfitOption: listing.upfitOption || 'standard',
       cabStyle: listing.cabStyle,
       bodyMaterial: listing.bodyMaterial,
       durability: listing.durability,
@@ -1273,23 +1333,16 @@ export default function App() {
         setCapitalFund((c) => c - listing.price + salvage);
         setFleet((prev) => [...prev.filter((u) => u.id !== targetUnit.id), newUnit]);
         setRetiredFleet((prev) => [
-          {
-            id: targetUnit.id,
-            callsign: targetUnit.callsign,
-            year: targetUnit.year,
-            brand: targetUnit.brand,
-            model: targetUnit.model,
-            category: targetUnit.category,
+          buildRetiredSnapshot(targetUnit, {
             disposition: 'Auctioned',
             retiredDate: `${currentMonthName} ${currentYear}`,
             retiredMonthIndex: monthIndex,
             finalMileage: targetUnit.mileage || 0,
             finalRuns: estimateUnitRunsFallback(targetUnit, currentYear),
             finalCondition: Math.round(targetUnit.condition || 0),
-            refurbished: Boolean(targetUnit.refurbished),
             proceeds: salvage,
             buyerOrReason: `Replaced by ${newUnit.callsign} (Surplus Auction)`
-          },
+          }),
           ...prev
         ]);
         setActiveEffects((prev) => prev.filter((e) => !(e.type === 'recall-risk' && e.unitId === targetUnit.id)));
@@ -1319,12 +1372,12 @@ export default function App() {
           newUnit
         ]);
         addLog(
-          `Purchased used ${listing.year} ${listing.brand} ${listing.model} (${newUnit.callsign}) for ${fmtMoney(listing.price)} replacing ${targetUnit.callsign}; old rig moved to Reserve Lot${
+          `Purchased used ${listing.year} ${listing.brand} ${listing.model} (${newUnit.callsign}) for ${fmtMoney(listing.price)} replacing ${targetUnit.callsign}; old rig moved to The Yard (Ready-Line)${
             renamedOld !== targetUnit.callsign ? ` as ${renamedOld}` : ''
           }.`
         );
         notify(
-          `${newUnit.callsign} replaced ${targetUnit.callsign} at ${destStation?.name}! Old rig moved to Reserve Lot${
+          `${newUnit.callsign} replaced ${targetUnit.callsign} at ${destStation?.name}! Old rig moved to The Yard${
             renamedOld !== targetUnit.callsign ? ` as ${renamedOld}` : ''
           }.`,
           'success'
@@ -1339,6 +1392,11 @@ export default function App() {
       notify(`${newUnit.callsign} delivered to ${destStation?.name}!`, 'success');
     }
 
+    setCareerStats((prev) => ({
+      ...prev,
+      unitsPurchasedUsed: (prev.unitsPurchasedUsed || 0) + 1,
+      totalCapitalSpent: (prev.totalCapitalSpent || 0) + (listing.price || 0)
+    }));
     setPurchaseRequest(null);
   };
 
@@ -1353,8 +1411,14 @@ export default function App() {
     const proj = STATION_PROJECTS[projectType];
     if (!st || !proj) return;
 
-    if (st.construction) {
-      notify(`${st.name} already has construction underway.`, 'error');
+    const otherActiveBuild = stations.find((s) => s.construction);
+    if (otherActiveBuild) {
+      notify(
+        otherActiveBuild.id === st.id
+          ? `${st.name} already has construction underway.`
+          : `Only 1 station project can run town-wide at a time (${otherActiveBuild.name.split('—')[0].trim()} has ${otherActiveBuild.construction.monthsRemaining}m left).`,
+        'error'
+      );
       return;
     }
 
@@ -1373,15 +1437,19 @@ export default function App() {
       notify(`${st.name} has reached its maximum bay expansion limit (${st.maxBays}).`, 'error');
       return;
     }
-    if (projectType === 'expand-lot' && st.bays >= st.maxBays) {
-      notify(`Reserve Lot has reached maximum capacity (${st.maxBays} spaces).`, 'error');
+    if (projectType === 'yard-aerial-lift' && st.hasAerialLift) {
+      notify('The Yard already has the Heavy Aerial Lift & Pit installed.', 'error');
+      return;
+    }
+    if (projectType === 'yard-bay3' && (st.maintenanceBays || 2) >= (st.maxMaintenanceBays || 3)) {
+      notify('The Yard already operates all 3 Heavy Maintenance Bays.', 'error');
       return;
     }
 
     if (proj.disruptedBays > 0) {
       const occ = getStationOccupancy({ st, fleet, buildQueue, includeQueue: true });
       if (occ.usedBays > st.bays - proj.disruptedBays) {
-        notify(`This upgrade closes 1 bay during construction! Move a truck to the Reserve Lot first.`, 'error');
+        notify(`This upgrade closes 1 bay during construction! Move a truck to The Yard first.`, 'error');
         return;
       }
     }
@@ -1433,26 +1501,25 @@ export default function App() {
     notify(`Directive Certified! +${fmtShortMoney(d.rewardCapital)} Capital & +${fmtShortMoney(d.rewardOpAnnual)}/yr Op Budget!`, 'success');
   };
 
+  const permitCooldownActive = lastPermitYear !== null && currentYear - lastPermitYear < 2;
+  const nextPermitAvailableYear = lastPermitYear !== null ? lastPermitYear + 2 : currentYear;
+
   const handlePetitionPermit = () => {
-    if (permitPitchedThisYear) {
-      notify('You already petitioned Town Council for a zoning expansion permit this fiscal year.', 'error');
+    if (permitCooldownActive) {
+      notify(`Zoning expansion permits can only be petitioned once every 2 fiscal years (next available in FY ${nextPermitAvailableYear}).`, 'error');
       return;
     }
     const st = stations.find((s) => s.id === permitStationId);
     const proj = STATION_PROJECTS[permitProjectType];
     if (!st || !proj) return;
 
-    if (st.isReserveLot && permitProjectType !== 'expand-lot') {
-      notify('For the Reserve Lot, choose Pave Reserve Lot Expansion.', 'error');
-      return;
-    }
-    if (!st.isReserveLot && permitProjectType === 'expand-lot') {
-      notify('Pave Reserve Lot Expansion only applies to Station 4 — Reserve Lot.', 'error');
+    if (st.isReserveLot) {
+      notify('Upgrades at The Yard (Heavy Aerial Lift & Bay 3 Expansion) are unlocked via Town Council Capital Directives.', 'error');
       return;
     }
 
-    setPermitPitchedThisYear(true);
-    const odds = Math.min(92, Math.max(30, councilApproval + 5));
+    setLastPermitYear(currentYear);
+    const odds = Math.min(86, Math.max(25, councilApproval));
     if (Math.random() * 100 < odds) {
       setApprovedPermits((prev) => [
         ...prev,
@@ -1467,13 +1534,33 @@ export default function App() {
     }
   };
 
-  // Individual Apparatus Management Actions
+  // Individual Apparatus Management & The Yard Triage Actions
   const handleMoveStation = (unitId, newStationId) => {
     const u = fleet.find((x) => x.id === unitId);
     const st = stations.find((s) => s.id === newStationId);
     if (!u || !st || u.stationId === newStationId) return;
     if (u.status === 'On Loan') {
       notify(`${u.callsign} is currently On Loan to ${u.loanedTo || 'another department'} and cannot be moved.`, 'error');
+      return;
+    }
+    if (u.status === 'Parts Donor') {
+      notify(`${u.callsign} is locked in The Yard as an irreversible Parts Donor (${u.donorMonths || 1}m left).`, 'error');
+      return;
+    }
+    if (u.status === 'Cold Storage') {
+      notify(`${u.callsign} is mothballed in Cold Storage — recommission it (1m prep) before deploying to a station.`, 'error');
+      return;
+    }
+    if (u.status === 'Recommissioning') {
+      notify(`${u.callsign} is recommissioning from Cold Storage (${u.recommissionMonths || 1}m left).`, 'error');
+      return;
+    }
+    if (u.status === 'In Shop') {
+      notify(`${u.callsign} is currently in active repair/refurbishment and cannot be reassigned until work completes.`, 'error');
+      return;
+    }
+    if (u.status === 'Pending Repair' && !st.isReserveLot) {
+      notify(`${u.callsign} is awaiting repair — you can move it to The Yard (to strip or store) or complete repairs before deploying to a station.`, 'error');
       return;
     }
     const capCheck = checkStationCapacity({
@@ -1488,27 +1575,50 @@ export default function App() {
       notify(capCheck.reason, 'error');
       return;
     }
+    const leavingYard = u.stationId === YARD_STATION_ID && !st.isReserveLot;
     setFleet((prev) =>
       prev.map((x) =>
         x.id === unitId
-          ? { ...x, stationId: newStationId, role: st.isReserveLot ? 'Reserve' : x.role }
+          ? {
+              ...x,
+              stationId: newStationId,
+              role: st.isReserveLot ? 'Reserve' : leavingYard ? 'Frontline' : x.role
+            }
           : x
       )
     );
+    // Keep any incoming replacement order synced to the truck's new station
+    setBuildQueue((prev) =>
+      prev.some((ord) => ord.replacesUnitId === unitId)
+        ? prev.map((ord) =>
+            ord.replacesUnitId === unitId ? { ...ord, stationId: newStationId } : ord
+          )
+        : prev
+    );
     if (st.isReserveLot) {
-      notify(`${u.callsign} moved to Reserve Lot and automatically set to Reserve.`, 'success');
+      notify(
+        `${u.callsign} moved to The Yard (${u.status === 'Pending Repair' ? 'Pending Repair' : 'Ready-Line Reserve'}).`,
+        'success'
+      );
+    } else if (leavingYard) {
+      notify(`${u.callsign} deployed from The Yard to ${st.name.split('—')[0].trim()} (Frontline).`, 'success');
     }
   };
 
   const handleToggleRole = (unitId) => {
     const u = fleet.find((x) => x.id === unitId);
     const st = stations.find((s) => s.id === u?.stationId);
-    if (u?.status === 'On Loan') {
+    if (!u) return;
+    if (u.status === 'On Loan') {
       notify(`${u.callsign} is currently On Loan and cannot change role until it returns.`, 'error');
       return;
     }
-    if (st?.isReserveLot && u?.role === 'Reserve') {
-      notify('Vehicles in the Reserve Lot stay on Reserve. Move this rig to Stations 1–3 to place it Frontline.', 'error');
+    if (u.status === 'Parts Donor' || u.status === 'Cold Storage' || u.status === 'Recommissioning') {
+      notify(`${u.callsign} cannot switch role while in ${u.status}.`, 'error');
+      return;
+    }
+    if (st?.isReserveLot && u.role === 'Reserve') {
+      notify('Vehicles parked at The Yard stay on Reserve. Move this rig to Stations 1–3 to place it Frontline.', 'error');
       return;
     }
     setFleet((prev) =>
@@ -1516,37 +1626,463 @@ export default function App() {
     );
   };
 
-  const handleShopOverhaul = (u) => {
-    if (activeDecision?.targetUnitId === u.id) {
-      notify(`Resolve the pending Chief's Desk decision involving ${u.callsign} before sending it to overhaul.`, 'error');
+  // The Yard: Maintenance Bay Intake, Swap to Lift & OEM Dealer Outsourcing
+  const consumeDonorKit = (brand) => {
+    setDonorPartsKits((prev) => {
+      const cur = Number(prev?.[brand]) || 0;
+      if (cur <= 1) {
+        const next = { ...(prev || {}) };
+        delete next[brand];
+        return next;
+      }
+      return { ...(prev || {}), [brand]: cur - 1 };
+    });
+    setCareerStats((prev) => ({
+      ...prev,
+      donorKitsUsed: (prev.donorKitsUsed || 0) + 1
+    }));
+  };
+
+  const handleAssignToYardBay = (unitId) => {
+    const u = fleet.find((x) => x.id === unitId);
+    if (!u || u.status !== 'Pending Repair') return;
+
+    if (isUnitBlockedByAerialLift(u, stations)) {
+      notify(
+        `${u.callsign} is an Aerial/Tower — install the Heavy Aerial Lift & Pit at The Yard or Outsource to OEM Dealer.`,
+        'error'
+      );
       return;
     }
-    const cost = getOverhaulCost(u);
-    if (operatingFund < cost) {
-      notify(`Need ${fmtMoney(cost)} in Operating Fund for Shop Overhaul.`, 'error');
+
+    const openBay = getOpenYardBayIndex(fleet, stations);
+    if (!openBay) {
+      notify('All Yard Maintenance Bays are occupied — use Swap to Lift or Outsource to OEM Dealer.', 'error');
       return;
     }
-    setOperatingFund((o) => o - cost);
+
+    const quote = computeInHouseBayQuote({
+      unit: u,
+      baseCost: u.shopBaseCost || 0,
+      baseMonths: u.repairMonths || 1,
+      donorPartsKits,
+      standardization,
+      alreadyPaid: Boolean(u.shopPaid),
+      alreadyAppliedDonorKit: Boolean(u.donorKitApplied)
+    });
+
+    const fund = u.shopCostFund || 'operating';
+    if (quote.finalCost > 0) {
+      if (fund === 'capital') {
+        if (capitalFund < quote.finalCost) {
+          notify(`Need ${fmtMoney(quote.finalCost)} in Capital Fund to start ${u.callsign}'s refurbishment.`, 'error');
+          return;
+        }
+        setCapitalFund((c) => c - quote.finalCost);
+      } else {
+        if (u.shopJobType !== 'breakdown' && operatingFund < quote.finalCost) {
+          notify(`Need ${fmtMoney(quote.finalCost)} in Operating Fund to start ${u.callsign}'s shop work.`, 'error');
+          return;
+        }
+        setOperatingFund((o) => o - quote.finalCost);
+      }
+    }
+
+    if (quote.usesDonorKit) {
+      consumeDonorKit(u.brand);
+    }
+
     setFleet((prev) =>
       prev.map((x) =>
         x.id === u.id
           ? {
               ...x,
               status: 'In Shop',
-              repairMonths: 2,
-              breakdownTitle: 'Scheduled Shop Overhaul',
-              pendingShopOutcome: { type: 'overhaul', condDelta: 16, maxCond: 92 }
+              shopLocation: 'yard-bay',
+              shopBayIndex: openBay,
+              repairMonths: quote.finalMonths,
+              repairTotalMonths: x.shopPaid ? x.repairTotalMonths || quote.finalMonths : quote.finalMonths,
+              shopPaid: true,
+              donorKitApplied: Boolean(x.donorKitApplied) || quote.usesDonorKit
             }
           : x
       )
     );
-    addLog(`Sent ${u.callsign} for Shop Overhaul (${fmtMoney(cost)}, 2 months — +16% condition on completion).`);
-    notify(`${u.callsign} sent to shop (2m • +16% condition when done).`, 'success');
+
+    const perkNotes = [];
+    if (quote.usesDonorKit) perkNotes.push(`${u.brand} Donor Kit (-25% / -1m)`);
+    if (quote.tier2SavedMonths > 0) perkNotes.push(`Tier 2 ${u.brand} parts (-${quote.tier2SavedMonths}m)`);
+    const perkSuffix = perkNotes.length > 0 ? ` [${perkNotes.join(' + ')}]` : '';
+    const costLabel = u.shopPaid
+      ? 'Resumed (already paid)'
+      : quote.finalCost === 0
+      ? 'Free'
+      : `${fmtMoney(quote.finalCost)} ${fund === 'capital' ? 'Cap' : 'Op'}`;
+
+    addLog(
+      `THE YARD BAY ${openBay}: Assigned ${u.callsign} (${u.breakdownTitle || 'Maintenance'}) — ${costLabel}, ${quote.finalMonths}m${perkSuffix}.`
+    );
+    notify(
+      `${u.callsign} rolled into Yard Bay ${openBay} (${quote.finalMonths}m)${perkSuffix}!`,
+      'success'
+    );
   };
 
-  const handleRefurbish = (u) => {
+  const handleSwapToLift = (queuedUnitId, bumpBayUnitId) => {
+    const queued = fleet.find((x) => x.id === queuedUnitId);
+    const bayRig = fleet.find((x) => x.id === bumpBayUnitId);
+    if (!queued || queued.status !== 'Pending Repair') return;
+    if (!bayRig || bayRig.status !== 'In Shop' || bayRig.shopLocation !== 'yard-bay') return;
+
+    if (isUnitBlockedByAerialLift(queued, stations)) {
+      notify(
+        `${queued.callsign} requires the Heavy Aerial Lift & Pit at The Yard — Outsource to OEM Dealer instead.`,
+        'error'
+      );
+      return;
+    }
+
+    const targetBayIdx = bayRig.shopBayIndex || 1;
+    const quote = computeInHouseBayQuote({
+      unit: queued,
+      baseCost: queued.shopBaseCost || 0,
+      baseMonths: queued.repairMonths || 1,
+      donorPartsKits,
+      standardization,
+      alreadyPaid: Boolean(queued.shopPaid),
+      alreadyAppliedDonorKit: Boolean(queued.donorKitApplied)
+    });
+
+    const fund = queued.shopCostFund || 'operating';
+    if (quote.finalCost > 0) {
+      if (fund === 'capital') {
+        if (capitalFund < quote.finalCost) {
+          notify(`Need ${fmtMoney(quote.finalCost)} in Capital Fund to swap ${queued.callsign} onto Bay ${targetBayIdx}.`, 'error');
+          return;
+        }
+        setCapitalFund((c) => c - quote.finalCost);
+      } else {
+        if (queued.shopJobType !== 'breakdown' && operatingFund < quote.finalCost) {
+          notify(`Need ${fmtMoney(quote.finalCost)} in Operating Fund to swap ${queued.callsign} onto Bay ${targetBayIdx}.`, 'error');
+          return;
+        }
+        setOperatingFund((o) => o - quote.finalCost);
+      }
+    }
+
+    if (quote.usesDonorKit) {
+      consumeDonorKit(queued.brand);
+    }
+
+    setFleet((prev) =>
+      prev.map((x) => {
+        if (x.id === bayRig.id) {
+          return {
+            ...x,
+            status: 'Pending Repair',
+            shopLocation: null,
+            shopBayIndex: null,
+            shopPaid: true
+          };
+        }
+        if (x.id === queued.id) {
+          return {
+            ...x,
+            status: 'In Shop',
+            shopLocation: 'yard-bay',
+            shopBayIndex: targetBayIdx,
+            repairMonths: quote.finalMonths,
+            repairTotalMonths: x.shopPaid ? x.repairTotalMonths || quote.finalMonths : quote.finalMonths,
+            shopPaid: true,
+            donorKitApplied: Boolean(x.donorKitApplied) || quote.usesDonorKit
+          };
+        }
+        return x;
+      })
+    );
+
+    const kitNote = quote.usesDonorKit ? ` (used ${queued.brand} Donor Kit!)` : '';
+    addLog(
+      `SWAP TO LIFT (Bay ${targetBayIdx}): Promoted ${queued.callsign} (${quote.finalMonths}m)${kitNote}; bumped ${bayRig.callsign} to Pending Queue (${bayRig.repairMonths}m preserved).`
+    );
+    notify(
+      `Swapped ${queued.callsign} onto Bay ${targetBayIdx}; ${bayRig.callsign} paused in queue (${bayRig.repairMonths}m left).`,
+      'success'
+    );
+  };
+
+  const handleOutsourceToDealer = (unitId) => {
+    const u = fleet.find((x) => x.id === unitId);
+    if (!u || u.status !== 'Pending Repair') return;
+
+    const dealerCost = getDealerOutsourceCost(u.shopBaseCost || 0, Boolean(u.shopPaid));
+    const fund = u.shopCostFund || 'operating';
+
+    if (dealerCost > 0) {
+      if (fund === 'capital') {
+        if (capitalFund < dealerCost) {
+          notify(`Need ${fmtMoney(dealerCost)} in Capital Fund to outsource ${u.callsign} to ${u.brand} OEM Dealer.`, 'error');
+          return;
+        }
+        setCapitalFund((c) => c - dealerCost);
+      } else {
+        if (operatingFund < dealerCost) {
+          notify(`Need ${fmtMoney(dealerCost)} in Operating Fund to outsource ${u.callsign} to ${u.brand} OEM Dealer.`, 'error');
+          return;
+        }
+        setOperatingFund((o) => o - dealerCost);
+      }
+    }
+
+    setFleet((prev) =>
+      prev.map((x) =>
+        x.id === u.id
+          ? {
+              ...x,
+              status: 'In Shop',
+              shopLocation: 'dealer',
+              shopBayIndex: null,
+              shopPaid: true,
+              repairTotalMonths: x.repairTotalMonths || x.repairMonths || 1
+            }
+          : x
+      )
+    );
+
+    addLog(
+      `OUTSOURCED TO DEALER: Sent ${u.callsign} (${u.breakdownTitle || 'Maintenance'}) to ${u.brand} OEM Dealer for ${
+        dealerCost === 0 ? 'Free (Recall)' : fmtMoney(dealerCost)
+      } (${u.repairMonths}m).`
+    );
+    notify(
+      `${u.callsign} outsourced to ${u.brand} OEM Dealer (${u.repairMonths}m • ${
+        dealerCost === 0 ? 'Free' : fmtShortMoney(dealerCost)
+      }).`,
+      'success'
+    );
+  };
+
+  // The Yard: Reserve Stall Modes (Cold Storage, Recommissioning, Parts Donor)
+  const handleEnterColdStorage = (unitId) => {
+    const u = fleet.find((x) => x.id === unitId);
+    if (!u) return;
+    if (u.stationId !== YARD_STATION_ID) {
+      notify('Move this truck into one of The Yard’s 6 Reserve Stalls before placing it in Cold Storage.', 'error');
+      return;
+    }
+    if (u.status !== 'Active') {
+      notify(`${u.callsign} must be Active (Ready-Line) to enter Cold Storage.`, 'error');
+      return;
+    }
+    if (activeDecision?.targetUnitId === u.id) {
+      notify(`Resolve the pending Chief's Desk decision involving ${u.callsign} first.`, 'error');
+      return;
+    }
+    if (operatingFund < COLD_STORAGE_PREP_FEE) {
+      notify(`Need ${fmtMoney(COLD_STORAGE_PREP_FEE)} in Operating Fund for Cold Storage mothballing prep.`, 'error');
+      return;
+    }
+    setOperatingFund((o) => o - COLD_STORAGE_PREP_FEE);
+    setFleet((prev) =>
+      prev.map((x) => (x.id === u.id ? { ...x, status: 'Cold Storage', role: 'Reserve' } : x))
+    );
+    addLog(`THE YARD: Placed ${u.callsign} into Cold Storage (-${fmtMoney(COLD_STORAGE_PREP_FEE)} Op prep fee; $0/mo PM).`);
+    notify(`${u.callsign} mothballed in Cold Storage ($0/mo PM).`, 'success');
+  };
+
+  const handleRecommissionUnit = (unitId) => {
+    const u = fleet.find((x) => x.id === unitId);
+    if (!u || u.status !== 'Cold Storage') return;
+    setFleet((prev) =>
+      prev.map((x) =>
+        x.id === u.id
+          ? { ...x, status: 'Recommissioning', recommissionMonths: RECOMMISSION_MONTHS }
+          : x
+      )
+    );
+    addLog(`THE YARD: Started ${RECOMMISSION_MONTHS}-month recommissioning prep on ${u.callsign} from Cold Storage.`);
+    notify(`${u.callsign} recommissioning from Cold Storage (${RECOMMISSION_MONTHS}m prep).`, 'success');
+  };
+
+  const handleDesignatePartsDonor = (unitId) => {
+    const u = fleet.find((x) => x.id === unitId);
+    if (!u) return;
+    if (u.stationId !== YARD_STATION_ID) {
+      notify('Park this truck in one of The Yard’s 6 Reserve Stalls before designating it as a Parts Donor.', 'error');
+      return;
+    }
+    if (u.status !== 'Active' && u.status !== 'Pending Repair' && u.status !== 'Cold Storage') {
+      notify(`${u.callsign} cannot be designated as a Parts Donor while ${u.status}.`, 'error');
+      return;
+    }
+    if (activeDecision?.targetUnitId === u.id) {
+      notify(`Resolve the pending Chief's Desk decision involving ${u.callsign} first.`, 'error');
+      return;
+    }
+    const incomingRep = buildQueue.find((b) => b.replacesUnitId === u.id);
+    if (incomingRep) {
+      notify(`${u.callsign} is scheduled to be replaced by incoming ${incomingRep.callsign} and cannot be stripped early.`, 'error');
+      return;
+    }
+    setFleet((prev) =>
+      prev.map((x) =>
+        x.id === u.id
+          ? {
+              ...x,
+              role: 'Reserve',
+              status: 'Parts Donor',
+              donorMonths: DONOR_STRIP_MONTHS,
+              donorTotalMonths: DONOR_STRIP_MONTHS,
+              repairMonths: 0,
+              repairTotalMonths: 0,
+              breakdownTitle: null,
+              shopLocation: null,
+              shopBayIndex: null,
+              shopJobType: null,
+              shopBaseCost: 0,
+              shopPaid: false,
+              pendingShopOutcome: null
+            }
+          : x
+      )
+    );
+    setActiveEffects((prev) => prev.filter((e) => !(e.type === 'recall-risk' && e.unitId === u.id)));
+    addLog(
+      `THE YARD: Designated ${u.callsign} (${u.year} ${u.brand}) as an irreversible Parts Donor (${DONOR_STRIP_MONTHS}m strip → scrap + 1 ${u.brand} Donor Parts Kit).`
+    );
+    notify(
+      `${u.callsign} locked as Parts Donor (${DONOR_STRIP_MONTHS}m strip → +1 ${u.brand} Donor Kit).`,
+      'success'
+    );
+  };
+
+  const handleShopOverhaul = (u, mode = 'yard') => {
+    if (activeDecision?.targetUnitId === u.id) {
+      notify(`Resolve the pending Chief's Desk decision involving ${u.callsign} before sending it to overhaul.`, 'error');
+      return;
+    }
+    if (u.status !== 'Active') {
+      notify(`${u.callsign} must be Active to begin a Shop Overhaul.`, 'error');
+      return;
+    }
+    const baseCost = getOverhaulCost(u);
+    const aerialBlocked = isUnitBlockedByAerialLift(u, stations);
+
+    if (mode === 'dealer') {
+      const dealerCost = getDealerOutsourceCost(baseCost, false);
+      if (operatingFund < dealerCost) {
+        notify(`Need ${fmtMoney(dealerCost)} in Operating Fund to outsource ${u.callsign}'s Overhaul to ${u.brand} Dealer.`, 'error');
+        return;
+      }
+      setOperatingFund((o) => o - dealerCost);
+      setFleet((prev) =>
+        prev.map((x) =>
+          x.id === u.id
+            ? {
+                ...x,
+                status: 'In Shop',
+                shopLocation: 'dealer',
+                shopBayIndex: null,
+                shopJobType: 'overhaul',
+                repairMonths: 2,
+                repairTotalMonths: 2,
+                shopBaseCost: baseCost,
+                shopPaid: true,
+                shopCostFund: 'operating',
+                donorKitApplied: false,
+                breakdownTitle: 'OEM Dealer Shop Overhaul',
+                pendingShopOutcome: { type: 'overhaul', condDelta: 16, maxCond: 92 }
+              }
+            : x
+        )
+      );
+      addLog(`OUTSOURCED OVERHAUL: Sent ${u.callsign} to ${u.brand} OEM Dealer (${fmtMoney(dealerCost)} Op, 2m — +16% condition).`);
+      notify(`${u.callsign} outsourced to ${u.brand} Dealer for Overhaul (2m)!`, 'success');
+      return;
+    }
+
+    if (aerialBlocked) {
+      notify('Aerials require the Heavy Aerial Lift & Pit at The Yard — use Outsource to Dealer instead.', 'error');
+      return;
+    }
+
+    const openBay = getOpenYardBayIndex(fleet, stations);
+    if (openBay) {
+      const quote = computeInHouseBayQuote({
+        unit: u,
+        baseCost,
+        baseMonths: 2,
+        donorPartsKits,
+        standardization,
+        alreadyPaid: false
+      });
+      if (operatingFund < quote.finalCost) {
+        notify(`Need ${fmtMoney(quote.finalCost)} in Operating Fund for Shop Overhaul.`, 'error');
+        return;
+      }
+      setOperatingFund((o) => o - quote.finalCost);
+      if (quote.usesDonorKit) consumeDonorKit(u.brand);
+      setFleet((prev) =>
+        prev.map((x) =>
+          x.id === u.id
+            ? {
+                ...x,
+                status: 'In Shop',
+                shopLocation: 'yard-bay',
+                shopBayIndex: openBay,
+                shopJobType: 'overhaul',
+                repairMonths: quote.finalMonths,
+                repairTotalMonths: quote.finalMonths,
+                shopBaseCost: baseCost,
+                shopPaid: true,
+                shopCostFund: 'operating',
+                donorKitApplied: quote.usesDonorKit,
+                breakdownTitle: 'Scheduled Shop Overhaul',
+                pendingShopOutcome: { type: 'overhaul', condDelta: 16, maxCond: 92 }
+              }
+            : x
+        )
+      );
+      const kitNote = quote.usesDonorKit ? ` [${u.brand} Donor Kit: -25%, -1m]` : '';
+      addLog(
+        `THE YARD BAY ${openBay}: Sent ${u.callsign} for Shop Overhaul (${fmtMoney(quote.finalCost)} Op, ${quote.finalMonths}m — +16% cond)${kitNote}.`
+      );
+      notify(`${u.callsign} rolled into Yard Bay ${openBay} for Overhaul (${quote.finalMonths}m)${kitNote}!`, 'success');
+    } else {
+      // Queue in Pending Repair at $0 upfront
+      setFleet((prev) =>
+        prev.map((x) =>
+          x.id === u.id
+            ? {
+                ...x,
+                status: 'Pending Repair',
+                shopLocation: null,
+                shopBayIndex: null,
+                shopJobType: 'overhaul',
+                repairMonths: 2,
+                repairTotalMonths: 2,
+                shopBaseCost: baseCost,
+                shopPaid: false,
+                shopCostFund: 'operating',
+                donorKitApplied: false,
+                breakdownTitle: 'Scheduled Shop Overhaul',
+                pendingShopOutcome: { type: 'overhaul', condDelta: 16, maxCond: 92 }
+              }
+            : x
+        )
+      );
+      addLog(`THE YARD QUEUE: Queued ${u.callsign} for Shop Overhaul (bays full — triage in The Yard).`);
+      notify(`${u.callsign} added to The Yard Pending Repair Queue (all bays full).`, 'info');
+    }
+  };
+
+  const handleRefurbish = (u, mode = 'yard') => {
     if (activeDecision?.targetUnitId === u.id) {
       notify(`Resolve the pending Chief's Desk decision involving ${u.callsign} before refurbishing it.`, 'error');
+      return;
+    }
+    if (u.status !== 'Active') {
+      notify(`${u.callsign} must be Active to begin Full Refurbishment.`, 'error');
       return;
     }
     const unitAge = Math.max(0, currentYear - u.year);
@@ -1554,28 +2090,115 @@ export default function App() {
       notify(`${u.callsign} is too new for an OEM Full Refurbishment.`, 'error');
       return;
     }
-    const cost = getRefurbCost(u);
-    if (capitalFund < cost) {
-      notify(`Need ${fmtMoney(cost)} in Capital Fund for OEM Refurbishment.`, 'error');
+    const baseCost = getRefurbCost(u);
+    const targetYear = Math.max(u.year, Math.min(currentYear - 1, u.year + 7));
+    const aerialBlocked = isUnitBlockedByAerialLift(u, stations);
+
+    if (mode === 'dealer') {
+      const dealerCost = getDealerOutsourceCost(baseCost, false);
+      if (capitalFund < dealerCost) {
+        notify(`Need ${fmtMoney(dealerCost)} in Capital Fund to outsource ${u.callsign}'s Refurbishment to ${u.brand} Dealer.`, 'error');
+        return;
+      }
+      setCapitalFund((c) => c - dealerCost);
+      setFleet((prev) =>
+        prev.map((x) =>
+          x.id === u.id
+            ? {
+                ...x,
+                status: 'In Shop',
+                shopLocation: 'dealer',
+                shopBayIndex: null,
+                shopJobType: 'refurb',
+                repairMonths: 5,
+                repairTotalMonths: 5,
+                shopBaseCost: baseCost,
+                shopPaid: true,
+                shopCostFund: 'capital',
+                donorKitApplied: false,
+                breakdownTitle: 'OEM Dealer Full Refurbishment',
+                pendingShopOutcome: { type: 'refurb', targetCond: 94, targetYear }
+              }
+            : x
+        )
+      );
+      addLog(`OUTSOURCED REFURB: Sent ${u.callsign} to ${u.brand} OEM Dealer (${fmtMoney(dealerCost)} Cap, 5m — 94% cond on completion).`);
+      notify(`${u.callsign} outsourced to ${u.brand} Dealer for Full Refurbishment (5m)!`, 'success');
       return;
     }
-    setCapitalFund((c) => c - cost);
-    const targetYear = Math.max(u.year, Math.min(currentYear - 1, u.year + 7));
-    setFleet((prev) =>
-      prev.map((x) =>
-        x.id === u.id
-          ? {
-              ...x,
-              status: 'In Shop',
-              repairMonths: 5,
-              breakdownTitle: 'OEM Full Refurbishment',
-              pendingShopOutcome: { type: 'refurb', targetCond: 94, targetYear }
-            }
-          : x
-      )
-    );
-    addLog(`Sent ${u.callsign} for OEM Refurbishment (${fmtMoney(cost)}, 5 months — restored to 94% on completion).`);
-    notify(`${u.callsign} sent for full OEM refurbishment (5m)!`, 'success');
+
+    if (aerialBlocked) {
+      notify('Aerials require the Heavy Aerial Lift & Pit at The Yard — use Outsource to Dealer instead.', 'error');
+      return;
+    }
+
+    const openBay = getOpenYardBayIndex(fleet, stations);
+    if (openBay) {
+      const quote = computeInHouseBayQuote({
+        unit: u,
+        baseCost,
+        baseMonths: 5,
+        donorPartsKits,
+        standardization,
+        alreadyPaid: false
+      });
+      if (capitalFund < quote.finalCost) {
+        notify(`Need ${fmtMoney(quote.finalCost)} in Capital Fund for In-House Refurbishment.`, 'error');
+        return;
+      }
+      setCapitalFund((c) => c - quote.finalCost);
+      if (quote.usesDonorKit) consumeDonorKit(u.brand);
+      setFleet((prev) =>
+        prev.map((x) =>
+          x.id === u.id
+            ? {
+                ...x,
+                status: 'In Shop',
+                shopLocation: 'yard-bay',
+                shopBayIndex: openBay,
+                shopJobType: 'refurb',
+                repairMonths: quote.finalMonths,
+                repairTotalMonths: quote.finalMonths,
+                shopBaseCost: baseCost,
+                shopPaid: true,
+                shopCostFund: 'capital',
+                donorKitApplied: quote.usesDonorKit,
+                breakdownTitle: 'In-House Full Refurbishment',
+                pendingShopOutcome: { type: 'refurb', targetCond: 94, targetYear }
+              }
+            : x
+        )
+      );
+      const kitNote = quote.usesDonorKit ? ` [${u.brand} Donor Kit: -25%, -1m]` : '';
+      addLog(
+        `THE YARD BAY ${openBay}: Started Full Refurbishment on ${u.callsign} (${fmtMoney(quote.finalCost)} Cap, ${quote.finalMonths}m)${kitNote}.`
+      );
+      notify(`${u.callsign} rolled into Yard Bay ${openBay} for Refurbishment (${quote.finalMonths}m)${kitNote}!`, 'success');
+    } else {
+      setFleet((prev) =>
+        prev.map((x) =>
+          x.id === u.id
+            ? {
+                ...x,
+                status: 'Pending Repair',
+                shopLocation: null,
+                shopBayIndex: null,
+                shopJobType: 'refurb',
+                repairMonths: 5,
+                repairTotalMonths: 5,
+                shopBaseCost: baseCost,
+                shopPaid: false,
+                shopCostFund: 'capital',
+                donorKitApplied: false,
+                breakdownTitle: 'In-House Full Refurbishment',
+                pendingShopOutcome: { type: 'refurb', targetCond: 94, targetYear }
+              }
+            : x
+        )
+      );
+      addLog(`THE YARD QUEUE: Queued ${u.callsign} for Full Refurbishment (bays full — triage in The Yard).`);
+      notify(`${u.callsign} added to The Yard Pending Repair Queue (all bays full).`, 'info');
+    }
   };
 
   const handleRepaintToDept = (u) => {
@@ -1665,34 +2288,48 @@ export default function App() {
       return;
     }
     if (u.status === 'In Shop') {
-      notify(`Cannot auction ${u.callsign} while it is in the shop (${u.repairMonths}m remaining).`, 'error');
+      notify(`Cannot auction ${u.callsign} while it is in active repair (${u.repairMonths}m remaining).`, 'error');
       return;
     }
-    const val = getSalvageValue(u, currentYear);
+    if (u.status === 'Parts Donor') {
+      notify(`${u.callsign} is locked as an irreversible Parts Donor (${u.donorMonths || 1}m remaining).`, 'error');
+      return;
+    }
+    if (u.status === 'Recommissioning') {
+      notify(`Cannot auction ${u.callsign} while recommissioning from Cold Storage (${u.recommissionMonths || 1}m remaining).`, 'error');
+      return;
+    }
+    const isBrokenAuction = u.status === 'Pending Repair';
+    const val = isBrokenAuction ? getBrokenAuctionValue(u, currentYear) : getSalvageValue(u, currentYear);
     setCapitalFund((c) => c + val);
     setFleet((prev) => prev.filter((x) => x.id !== u.id));
     setRetiredFleet((prev) => [
-      {
-        id: u.id,
-        callsign: u.callsign,
-        year: u.year,
-        brand: u.brand,
-        model: u.model,
-        category: u.category,
+      buildRetiredSnapshot(u, {
         disposition: 'Auctioned',
         retiredDate: `${currentMonthName} ${currentYear}`,
         retiredMonthIndex: monthIndex,
         finalMileage: u.mileage || 0,
         finalRuns: estimateUnitRunsFallback(u, currentYear),
         finalCondition: Math.round(u.condition || 0),
-        refurbished: Boolean(u.refurbished),
         proceeds: val,
-        buyerOrReason: 'Municipal Surplus Auction'
-      },
+        buyerOrReason: isBrokenAuction
+          ? `As-Is Surplus Auction (${u.breakdownTitle || 'Pending Repair'})`
+          : 'Municipal Surplus Auction'
+      }),
       ...prev
     ]);
+    setActiveEffects((prev) => prev.filter((e) => !(e.type === 'recall-risk' && e.unitId === u.id)));
+    setBuildQueue((prev) =>
+      prev.map((ord) =>
+        ord.replacesUnitId === u.id
+          ? { ...ord, replacesUnitId: null, replacesCallsign: null, replaceDisposition: null }
+          : ord
+      )
+    );
     setSelectedUnitId(null);
-    addLog(`Retired & auctioned ${u.callsign} (${u.year} ${u.brand}) for ${fmtMoney(val)}.`);
+    addLog(
+      `Retired & auctioned ${u.callsign} (${u.year} ${u.brand}${isBrokenAuction ? ', as-is broken' : ''}) for ${fmtMoney(val)}.`
+    );
     notify(`${u.callsign} sold at municipal auction for ${fmtMoney(val)}.`, 'success');
   };
 
@@ -1716,8 +2353,16 @@ export default function App() {
     const age = currentYear - u.year;
     const estCost = isAerial(u.category)
       ? 1380000
+      : isHazMat(u.category)
+      ? 1050000
       : isHeavyRescue(u.category)
       ? 1050000
+      : isTanker(u.category)
+      ? 680000
+      : isBrush(u.category)
+      ? 280000
+      : isCommandSuv(u.category)
+      ? 105000
       : u.category === 'ambulance'
       ? 320000
       : 860000;
@@ -1769,6 +2414,38 @@ export default function App() {
     setActiveTab('procurement');
   };
 
+  // Apparatus Hall of Fame (Manual Legend Pinning — up to 6 Retired Rigs)
+  const handleToggleHallOfFame = (retiredRecord) => {
+    if (!retiredRecord) return;
+    const key = `${retiredRecord.id}-${retiredRecord.retiredMonthIndex ?? 0}`;
+    const alreadyPinned = hallOfFameLegends.some((l) => l.key === key);
+    if (alreadyPinned) {
+      setHallOfFameLegends((prev) => prev.filter((l) => l.key !== key));
+      notify(`Removed ${retiredRecord.callsign} from Apparatus Hall of Fame.`, 'info');
+      return;
+    }
+    if (hallOfFameLegends.length >= HALL_OF_FAME_CAP) {
+      notify(`Hall of Fame holds up to ${HALL_OF_FAME_CAP} inducted legends. Remove one to pin another.`, 'error');
+      return;
+    }
+    setHallOfFameLegends((prev) => [
+      ...prev,
+      {
+        key,
+        retiredId: retiredRecord.id,
+        retiredMonthIndex: retiredRecord.retiredMonthIndex ?? 0,
+        caption: `Honored for faithful Northbridge Fire-Rescue service (${retiredRecord.retiredDate}).`
+      }
+    ]);
+    notify(`Inducted ${retiredRecord.callsign} into the Apparatus Hall of Fame!`, 'success');
+  };
+
+  const handleUpdateLegendCaption = (key, caption) => {
+    setHallOfFameLegends((prev) =>
+      prev.map((l) => (l.key === key ? { ...l, caption: String(caption || '').slice(0, 90) } : l))
+    );
+  };
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans pb-16">
       <Header
@@ -1780,7 +2457,10 @@ export default function App() {
         lastSavedAt={lastSavedAt}
         activeTab={activeTab}
         buildQueueLength={buildQueue.length}
+        pendingRepairCount={analytics.pendingRepairCount}
         hasPendingDecision={Boolean(activeDecision)}
+        hasPendingBudgetHearing={Boolean(activeBudgetHearing)}
+        unreadTrophyCount={unreadTrophyCount}
         activeDeskCount={activeEffects.length + analytics.onLoanCount}
         onSelectTab={setActiveTab}
         onOpenSave={() => {
@@ -1789,6 +2469,7 @@ export default function App() {
         }}
         onOpenLivery={() => setShowLiveryModal(true)}
         onAdvanceMonth={handleAdvanceMonth}
+        onFastForward={handleFastForward}
       />
 
       <Toast toast={toast} onDismiss={() => setToast(null)} />
@@ -1812,6 +2493,10 @@ export default function App() {
             stations={stations}
             leases={leases}
             retiredFleet={retiredFleet}
+            hallOfFameLegends={hallOfFameLegends}
+            onToggleHallOfFame={handleToggleHallOfFame}
+            donorPartsKits={donorPartsKits}
+            standardization={standardization}
             stationCallStats={stationCallStats}
             lastMajorIncident={lastMajorIncident}
             onDismissMajorIncident={() => setLastMajorIncident(null)}
@@ -1829,6 +2514,9 @@ export default function App() {
             onManageStation={setManagingStationId}
             onSelectUnit={setSelectedUnitId}
             onPlanReplacement={handlePlanReplacement}
+            onAssignToYardBay={handleAssignToYardBay}
+            onSwapToLift={handleSwapToLift}
+            onOutsourceToDealer={handleOutsourceToDealer}
           />
         )}
 
@@ -1860,6 +2548,8 @@ export default function App() {
             setBuilderTank={setBuilderTank}
             builderBody={builderBody}
             setBuilderBody={setBuilderBody}
+            builderUpfit={builderUpfit}
+            setBuilderUpfit={setBuilderUpfit}
             builderQuantity={builderQuantity}
             setBuilderQuantity={setBuilderQuantity}
             builderPayment={builderPayment}
@@ -1881,7 +2571,8 @@ export default function App() {
             stations={stations}
             directives={directives}
             approvedPermits={approvedPermits}
-            permitPitchedThisYear={permitPitchedThisYear}
+            permitCooldownActive={permitCooldownActive}
+            nextPermitAvailableYear={nextPermitAvailableYear}
             permitStationId={permitStationId}
             setPermitStationId={setPermitStationId}
             permitProjectType={permitProjectType}
@@ -1899,26 +2590,50 @@ export default function App() {
             setGrantUnitId={setGrantUnitId}
             analytics={analytics}
             getDirectiveProgressFor={getDirectiveProgressFor}
+            isDirectiveUnlockedFor={isDirectiveUnlockedFor}
             onManageStation={setManagingStationId}
             onClaimDirective={handleClaimDirective}
             onPetitionPermit={handlePetitionPermit}
             onPitchBond={handlePitchBond}
             onApplyGrant={handleApplyGrant}
+            activeBudgetHearing={activeBudgetHearing}
+            budgetHearingHistory={budgetHearingHistory}
+            onOpenBudgetHearing={() => setShowBudgetHearingModal(true)}
           />
         )}
         {activeTab === 'desk' && (
           <ChiefsDeskTab
+            deskViewMode={deskViewMode}
+            setDeskViewMode={setDeskViewMode}
             activeDecision={activeDecision}
             activeEffects={activeEffects}
             fleet={fleet}
+            retiredFleet={retiredFleet}
+            stations={stations}
+            directives={directives}
             decisionHistory={decisionHistory}
+            analytics={analytics}
+            standardization={standardization}
+            monthIndex={monthIndex}
+            currentYear={currentYear}
+            operatingFund={operatingFund}
+            councilApproval={councilApproval}
+            careerStats={careerStats}
+            unlockedTrophies={unlockedTrophies}
+            unreadTrophyCount={unreadTrophyCount}
+            hallOfFameLegends={hallOfFameLegends}
+            livery={livery}
+            emsLivery={emsLivery}
             onOpenDecisionModal={() => setShowDecisionModal(true)}
+            onToggleHallOfFame={handleToggleHallOfFame}
+            onUpdateLegendCaption={handleUpdateLegendCaption}
           />
         )}
       </main>
 
       <StationModal
         station={managingStation}
+        stations={stations}
         fleet={fleet}
         buildQueue={buildQueue}
         authMap={managingStation ? getAuthorizedProjects(managingStation) : {}}
@@ -1933,10 +2648,13 @@ export default function App() {
 
       <UnitModal
         unit={selectedUnit}
+        fleet={fleet}
         livery={livery}
         emsLivery={emsLivery}
         currentYear={currentYear}
         stations={stations}
+        donorPartsKits={donorPartsKits}
+        standardization={standardization}
         isDecisionTarget={Boolean(selectedUnit && activeDecision?.targetUnitId === selectedUnit.id)}
         incomingReplacement={
           selectedUnit ? buildQueue.find((b) => b.replacesUnitId === selectedUnit.id) || null : null
@@ -1958,6 +2676,11 @@ export default function App() {
         onShopOverhaul={handleShopOverhaul}
         onRefurbish={handleRefurbish}
         onAuctionUnit={handleAuctionUnit}
+        onAssignToYardBay={handleAssignToYardBay}
+        onOutsourceToDealer={handleOutsourceToDealer}
+        onEnterColdStorage={handleEnterColdStorage}
+        onRecommissionUnit={handleRecommissionUnit}
+        onDesignatePartsDonor={handleDesignatePartsDonor}
       />
 
       <LiveryModal
@@ -1979,6 +2702,20 @@ export default function App() {
         operatingFund={operatingFund}
         onResolve={handleResolveDecision}
         onMinimize={() => setShowDecisionModal(false)}
+      />
+
+      <BudgetHearingModal
+        hearing={activeBudgetHearing}
+        isOpen={showBudgetHearingModal}
+        annualCapitalBudget={annualCapitalBudget}
+        annualOperatingBudget={annualOperatingBudget}
+        leases={leases}
+        onUpdateHearing={handleUpdateBudgetHearing}
+        onAnswerQuestion={handleAnswerBudgetQuestion}
+        onNextQuestion={handleNextBudgetQuestion}
+        onCallVote={handleCallBudgetVote}
+        onFinalizeHearing={handleFinalizeBudgetHearing}
+        onMinimize={() => setShowBudgetHearingModal(false)}
       />
 
       <PurchaseAssignmentModal

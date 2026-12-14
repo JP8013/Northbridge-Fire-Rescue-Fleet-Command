@@ -69,6 +69,7 @@ export default function LiveryModal({
   }));
   const [draftCadGrid, setDraftCadGrid] = useState(() => Boolean(livery?.cadGrid));
   const [syncAllOnApply, setSyncAllOnApply] = useState(false);
+  const [firePreviewSet, setFirePreviewSet] = useState('core'); // core | specialty
 
   useEffect(() => {
     if (!isOpen) return;
@@ -230,49 +231,141 @@ export default function LiveryModal({
         <div className="p-5 space-y-5 overflow-y-auto text-xs">
           {/* Live Rig Previews */}
           {studioTab === 'fire' ? (
-            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <div>
-                <div className="text-[10px] text-slate-400 font-bold mb-1">Engine 1 • Rescue-Pumper</div>
-                <ApparatusSVG
-                  category="rescue-pumper"
-                  brand="Pierce"
-                  model="Velocity Rescue-Pumper"
-                  callsign="Engine 1"
-                  livery={previewLivery}
-                  cabStyle='10" Raised Roof'
-                  year={currentYear}
-                  condition={100}
-                  className="w-full h-24"
-                />
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] uppercase tracking-wider font-extrabold text-slate-400">
+                  Live Department Livery Preview
+                </span>
+                <div className="inline-flex bg-slate-900 border border-slate-800 rounded-lg p-0.5 gap-0.5 text-[10px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setFirePreviewSet('core')}
+                    className={`px-2.5 py-1 rounded-md cursor-pointer transition ${
+                      firePreviewSet === 'core' ? 'bg-red-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Core Fleet
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFirePreviewSet('specialty')}
+                    className={`px-2.5 py-1 rounded-md cursor-pointer transition ${
+                      firePreviewSet === 'specialty' ? 'bg-red-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Brush / Tanker / HazMat / SUV
+                  </button>
+                </div>
               </div>
-              <div>
-                <div className="text-[10px] text-slate-400 font-bold mb-1">Tower 1 • Mid-Mount Tower</div>
-                <ApparatusSVG
-                  category="tower-ladder"
-                  brand="Sutphen"
-                  model="SPH 100' Mid-Mount Tower"
-                  callsign="Tower 1"
-                  livery={previewLivery}
-                  cabStyle="Flat Roof Cab"
-                  year={currentYear}
-                  condition={100}
-                  className="w-full h-24"
-                />
-              </div>
-              <div>
-                <div className="text-[10px] text-slate-400 font-bold mb-1">Rescue 1 • Heavy Rescue</div>
-                <ApparatusSVG
-                  category="heavy-rescue"
-                  brand="Pierce"
-                  model="Velocity Heavy Rescue"
-                  callsign="Rescue 1"
-                  livery={previewLivery}
-                  cabStyle='10" Raised Roof'
-                  year={currentYear}
-                  condition={100}
-                  className="w-full h-24"
-                />
-              </div>
+
+              {firePreviewSet === 'core' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <div className="text-[10px] text-slate-400 font-bold mb-1">Engine 1 • Rescue-Pumper</div>
+                    <ApparatusSVG
+                      category="rescue-pumper"
+                      brand="Pierce"
+                      model="Velocity Rescue-Pumper"
+                      callsign="Engine 1"
+                      livery={previewLivery}
+                      cabStyle='10" Raised Roof'
+                      year={currentYear}
+                      condition={100}
+                      className="w-full h-24"
+                    />
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400 font-bold mb-1">Tower 1 • Mid-Mount Tower</div>
+                    <ApparatusSVG
+                      category="tower-ladder"
+                      brand="Sutphen"
+                      model="SPH 100' Mid-Mount Tower"
+                      callsign="Tower 1"
+                      livery={previewLivery}
+                      cabStyle="Flat Roof Cab"
+                      year={currentYear}
+                      condition={100}
+                      className="w-full h-24"
+                    />
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400 font-bold mb-1">Rescue 1 • Heavy Rescue</div>
+                    <ApparatusSVG
+                      category="heavy-rescue"
+                      brand="Pierce"
+                      model="Velocity Heavy Rescue"
+                      callsign="Rescue 1"
+                      livery={previewLivery}
+                      cabStyle='10" Raised Roof'
+                      year={currentYear}
+                      condition={100}
+                      className="w-full h-24"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <div className="text-[10px] text-slate-400 font-bold mb-1">Brush 1 • F-550 Type 6 (Off-Road Turret)</div>
+                    <ApparatusSVG
+                      category="brush"
+                      brand="Ford F-550 / Skeeter"
+                      model="Type 6 Brush Truck"
+                      callsign="Brush 1"
+                      livery={previewLivery}
+                      upfitOption="offroad-turret"
+                      tankGal={300}
+                      year={currentYear}
+                      condition={100}
+                      className="w-full h-24"
+                    />
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400 font-bold mb-1">Tanker 1 • 3000-Gal Elliptical</div>
+                    <ApparatusSVG
+                      category="tanker"
+                      brand="Freightliner / Fouts"
+                      model="M2-112 3000-Gal Elliptical Tanker"
+                      callsign="Tanker 1"
+                      livery={previewLivery}
+                      tankGal={3000}
+                      pumpGpm={1000}
+                      year={currentYear}
+                      condition={100}
+                      className="w-full h-24"
+                    />
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400 font-bold mb-1">HazMat 1 • Velocity Command (Sat Mast)</div>
+                    <ApparatusSVG
+                      category="hazmat"
+                      brand="Pierce"
+                      model="Velocity Walk-In HazMat / Command"
+                      callsign="HazMat 1"
+                      livery={previewLivery}
+                      cabStyle='10" Raised Roof'
+                      upfitOption="command-mast"
+                      year={currentYear}
+                      condition={100}
+                      className="w-full h-24"
+                    />
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400 font-bold mb-1">Battalion 1 • Tahoe PPV (Tactical)</div>
+                    <ApparatusSVG
+                      category="command-suv"
+                      brand="Chevrolet"
+                      model="Tahoe PPV Battalion SUV"
+                      callsign="Battalion 1"
+                      livery={previewLivery}
+                      upfitOption="tactical-command"
+                      year={currentYear}
+                      condition={100}
+                      className="w-full h-24"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 gap-3">

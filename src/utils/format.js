@@ -10,6 +10,20 @@ export const fmtShortMoney = (n) => {
 export const isAerial = (cat) => cat === 'aerial-stick' || cat === 'tower-ladder';
 export const isEngine = (cat) => cat === 'pumper' || cat === 'rescue-pumper';
 export const isHeavyRescue = (cat) => cat === 'heavy-rescue';
+export const isBrush = (cat) => cat === 'brush';
+export const isTanker = (cat) => cat === 'tanker';
+export const isHazMat = (cat) => cat === 'hazmat';
+export const isCommandSuv = (cat) => cat === 'command-suv';
+
+export function getNfpaLimits(cat) {
+  if (cat === 'ambulance' || cat === 'command-suv') {
+    return { frontline: 7, retire: 10 };
+  }
+  if (cat === 'brush') {
+    return { frontline: 10, retire: 15 };
+  }
+  return { frontline: 15, retire: 20 };
+}
 
 export const getConditionColor = (c) => {
   if (c >= 75) return 'text-emerald-400';

@@ -11,13 +11,18 @@ export default function Header({
   lastSavedAt,
   activeTab,
   buildQueueLength,
+  pendingRepairCount = 0,
   hasPendingDecision,
+  hasPendingBudgetHearing,
+  unreadTrophyCount = 0,
   activeDeskCount,
   onSelectTab,
   onOpenSave,
   onOpenLivery,
-  onAdvanceMonth
+  onAdvanceMonth,
+  onFastForward
 }) {
+  const hasBlockingAction = hasPendingBudgetHearing || hasPendingDecision;
   return (
     <header className="sticky top-0 z-30 bg-slate-900/95 backdrop-blur border-b border-slate-800 shadow-lg">
       <div className="max-w-7xl mx-auto px-3 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -76,23 +81,45 @@ export default function Header({
           <button
             onClick={onAdvanceMonth}
             className={`px-3.5 py-2 rounded-xl text-xs font-extrabold text-white shadow-md flex items-center gap-1.5 cursor-pointer transition active:scale-95 ${
-              hasPendingDecision
+              hasBlockingAction
                 ? 'bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 shadow-amber-900/40'
                 : 'bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 shadow-red-900/40'
             }`}
           >
-            <span>{hasPendingDecision ? 'Decision Pending' : 'Next Month'}</span>
-            {hasPendingDecision ? <Icons.Clipboard className="w-4 h-4" /> : <Icons.FastForward className="w-4 h-4" />}
+            <span>
+              {hasPendingBudgetHearing
+                ? 'Budget Hearing'
+                : hasPendingDecision
+                ? 'Decision Pending'
+                : 'Next Month'}
+            </span>
+            {hasPendingBudgetHearing ? (
+              <Icons.Landmark className="w-4 h-4" />
+            ) : hasPendingDecision ? (
+              <Icons.Clipboard className="w-4 h-4" />
+            ) : (
+              <Icons.FastForward className="w-4 h-4" />
+            )}
           </button>
+          {!hasBlockingAction && (
+            <button
+              onClick={onFastForward}
+              title="Fast-forward up to 6 months, auto-stopping on any Budget Hearing, Chief's Desk Decision, Major Incident, Delivery, Grant, or Breakdown"
+              className="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-extrabold text-amber-300 flex items-center gap-1 cursor-pointer transition active:scale-95"
+            >
+              <span>Skip</span>
+              <Icons.FastForward className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
       {/* Navigation Tabs */}
       <div className="max-w-7xl mx-auto px-3 sm:px-5 flex gap-1 border-t border-slate-800/80 overflow-x-auto">
         {[
-          { id: 'stations', label: 'Stations & Fleet', icon: Icons.Building },
+          { id: 'stations', label: 'Stations & Fleet', icon: Icons.Building, isStations: true },
           { id: 'procurement', label: `Procurement & Used (${buildQueueLength})`, icon: Icons.ShoppingCart },
-          { id: 'finance', label: 'Town Hall & Budget', icon: Icons.Landmark },
+          { id: 'finance', label: 'Town Hall & Budget', icon: Icons.Landmark, isFinance: true },
           { id: 'desk', label: "Chief's Desk", icon: Icons.Clipboard, isDesk: true }
         ].map((tab) => {
           const TabIcon = tab.icon;
@@ -109,15 +136,30 @@ export default function Header({
             >
               <TabIcon className="w-3.5 h-3.5" />
               <span>{tab.label}</span>
-              {tab.isDesk && (hasPendingDecision || activeDeskCount > 0) && (
+              {tab.isStations && pendingRepairCount > 0 && (
+                <span
+                  title={`${pendingRepairCount} apparatus awaiting triage in The Yard's Pending Repair Queue`}
+                  className="ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-extrabold leading-none bg-rose-500 text-white"
+                >
+                  {pendingRepairCount}
+                </span>
+              )}
+              {tab.isFinance && hasPendingBudgetHearing && (
+                <span className="ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-extrabold leading-none bg-amber-500 text-slate-950">
+                  !
+                </span>
+              )}
+              {tab.isDesk && (hasPendingDecision || unreadTrophyCount > 0 || activeDeskCount > 0) && (
                 <span
                   className={`ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-extrabold leading-none ${
                     hasPendingDecision
                       ? 'bg-amber-500 text-slate-950'
+                      : unreadTrophyCount > 0
+                      ? 'bg-amber-400 text-slate-950'
                       : 'bg-amber-500/20 border border-amber-500/40 text-amber-300'
                   }`}
                 >
-                  {hasPendingDecision ? '!' : activeDeskCount}
+                  {hasPendingDecision ? '!' : unreadTrophyCount > 0 ? `★${unreadTrophyCount}` : activeDeskCount}
                 </span>
               )}
             </button>

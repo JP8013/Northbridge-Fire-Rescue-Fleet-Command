@@ -20,6 +20,14 @@ const TIER1_PM_REDUCTION_MAP = {
 
 export const isFireApparatus = (category) => Boolean(category) && category !== 'ambulance';
 
+// Heavy Fire OEM apparatus eligible for OEM Brand Loyalty & Multi-Unit Fire Standardization
+// (Excludes Ambulances, light Brush trucks & Battalion SUVs to prevent cheap loyalty farming)
+export const isOemStandardizable = (category) =>
+  Boolean(category) &&
+  category !== 'ambulance' &&
+  category !== 'brush' &&
+  category !== 'command-suv';
+
 export function normalizeFireBrand(brand = '') {
   const raw = String(brand).trim();
   const low = raw.toLowerCase();
@@ -89,7 +97,7 @@ export function buildBrandLoyaltyInfo(brand, count) {
 export function computeOemStandardization(fleet = []) {
   const counts = {};
   fleet.forEach((u) => {
-    if (!isFireApparatus(u.category)) return;
+    if (!isOemStandardizable(u.category)) return;
     const norm = normalizeFireBrand(u.brand);
     if (!norm) return;
     counts[norm] = (counts[norm] || 0) + 1;
